@@ -3,7 +3,9 @@
 // Quaternion, Color. Pure Lua-side math (no il2cpp round-trips).
 // ---------------------------------------------------------------------------
 #include "bindings.hpp"
+
 #include <cmath>
+#include <cstdio>
 
 namespace ule::bindings {
 
@@ -22,14 +24,14 @@ sol::object MakeV2(sol::state_view lua, const V2& v) {
 sol::object MakeV3(sol::state_view lua, const V3& v) {
     return sol::make_object(lua, v);
 }
-sol::object MakeV4(sol::state_view lua, const V4& v, const std::string& typeName) {
+sol::object MakeV4(sol::state_view lua, const V4& v, std::string_view typeName) {
     // V4-kind covers Vector4 / Quaternion / Color / Rect - construct the Lua
     // type that matches the il2cpp type name.
-    if (typeName.find("Quaternion") != std::string::npos) {
+    if (typeName.find("Quaternion") != std::string_view::npos) {
         QuaternionQ q{v.x, v.y, v.z, v.w};
         return sol::make_object(lua, q);
     }
-    if (typeName.find("Color") != std::string::npos) {
+    if (typeName.find("Color") != std::string_view::npos) {
         ColorC c{v.x, v.y, v.z, v.w};
         return sol::make_object(lua, c);
     }

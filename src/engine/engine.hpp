@@ -107,8 +107,6 @@ public:
     Engine& operator=(const Engine&) = delete;
 
 private:
-    friend struct EngineAccess;   // lets RunHookCallback reach internals
-
     std::unique_ptr<sol::state> lua;
     std::recursive_mutex luaMutex;      // serializes ALL Lua execution
     std::atomic<bool> ready{false};

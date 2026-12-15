@@ -3,29 +3,19 @@
 #include <stdexcept>
 #include <cstring>
 
+#include "mono_types.hpp"
+
 namespace ule {
 
 using il2cpp::Il2CppClass;
 using il2cpp::Il2CppType;
 using il2cpp::MethodInfo;
 
-// il2cpp type enums (stable values across all supported Unity versions).
-enum : unsigned int {
-    kMonoEnd = 0x00, kMonoVoid = 0x01, kMonoBoolean = 0x02, kMonoChar = 0x03,
-    kMonoI1 = 0x04, kMonoU1 = 0x05, kMonoI2 = 0x06, kMonoU2 = 0x07,
-    kMonoI4 = 0x08, kMonoU4 = 0x09, kMonoI8 = 0x0a, kMonoU8 = 0x0b,
-    kMonoR4 = 0x0c, kMonoR8 = 0x0d, kMonoString = 0x0e, kMonoPtr = 0x0f,
-    kMonoByRef = 0x10, kMonoValueType = 0x11, kMonoClass = 0x12,
-    kMonoVar = 0x13, kMonoArray = 0x14, kMonoGenericInst = 0x15,
-    kMonoTypeByRef = 0x16, kMonoI = 0x18, kMonoU = 0x19,
-    kMonoFnPtr = 0x1b, kMonoObject = 0x1c, kMonoSzArray = 0x1d,
-    kMonoMVar = 0x1e, kMonoCModReqD = 0x1f, kMonoInternal = 0x21,
-    kMonoModifier = 0x40, kMonoSentinel = 0x41, kMonoPinned = 0x45,
-};
+using enum mono::Type;   // kVoid, kBoolean, ... constants (mono_types.hpp)
 
 // Struct args/returns beyond this are refused (protects the ffi stack
 // staging); real game types stay far below it.
-static constexpr uint32_t kMaxStructBytes = 1024;
+static constexpr uint32_t kMaxStructBytes = kMaxStructSize;
 
 static bool IsUnityEngineStruct(const Il2CppClass* k, const char* wantName) {
     return k && std::strcmp(k->namespaze, "UnityEngine") == 0 &&
@@ -41,24 +31,24 @@ static std::string ClassFullName(const Il2CppClass* k) {
 
 std::string TypeNameOf(const Il2CppType* type) {
     if (!type) return "<null>";
-    switch (type->type) {
-        case kMonoVoid: return "void";
-        case kMonoBoolean: return "bool";
-        case kMonoChar: return "char";
-        case kMonoI1: return "sbyte";
-        case kMonoU1: return "byte";
-        case kMonoI2: return "short";
-        case kMonoU2: return "ushort";
-        case kMonoI4: return "int";
-        case kMonoU4: return "uint";
-        case kMonoI8: return "long";
-        case kMonoU8: return "ulong";
-        case kMonoR4: return "float";
-        case kMonoR8: return "double";
-        case kMonoString: return "string";
-        case kMonoI: return "IntPtr";
-        case kMonoU: return "UIntPtr";
-        case kMonoObject: return "object";
+    switch ((unsigned) type->type) {
+        case mono::kVoid: return "void";
+        case mono::kBoolean: return "bool";
+        case mono::kChar: return "char";
+        case mono::kI1: return "sbyte";
+        case mono::kU1: return "byte";
+        case mono::kI2: return "short";
+        case mono::kU2: return "ushort";
+        case mono::kI4: return "int";
+        case mono::kU4: return "uint";
+        case mono::kI8: return "long";
+        case mono::kU8: return "ulong";
+        case mono::kR4: return "float";
+        case mono::kR8: return "double";
+        case mono::kString: return "string";
+        case mono::kI: return "IntPtr";
+        case mono::kU: return "UIntPtr";
+        case mono::kObject: return "object";
         default: break;
     }
     Il2CppClass* k = il2cpp::api.class_from_il2cpp_type(type);
@@ -68,17 +58,17 @@ std::string TypeNameOf(const Il2CppType* type) {
 // Scalar width + signedness of an il2cpp integer-ish type.
 static bool IntegralTraits(const Il2CppType* t, uint8_t& width, bool& isUnsigned) {
     if (!t) { width = 8; isUnsigned = false; return true; }
-    switch (t->type) {
-        case kMonoBoolean: width = 1; isUnsigned = true;  return true;
-        case kMonoChar:    width = 2; isUnsigned = true;  return true;
-        case kMonoI1:      width = 1; isUnsigned = false; return true;
-        case kMonoU1:      width = 1; isUnsigned = true;  return true;
-        case kMonoI2:      width = 2; isUnsigned = false; return true;
-        case kMonoU2:      width = 2; isUnsigned = true;  return true;
-        case kMonoI4:      width = 4; isUnsigned = false; return true;
-        case kMonoU4:      width = 4; isUnsigned = true;  return true;
-        case kMonoI8:      width = 8; isUnsigned = false; return true;
-        case kMonoU8:      width = 8; isUnsigned = true;  return true;
+    switch ((unsigned) t->type) {
+        case mono::kBoolean: width = 1; isUnsigned = true;  return true;
+        case mono::kChar:    width = 2; isUnsigned = true;  return true;
+        case mono::kI1:      width = 1; isUnsigned = false; return true;
+        case mono::kU1:      width = 1; isUnsigned = true;  return true;
+        case mono::kI2:      width = 2; isUnsigned = false; return true;
+        case mono::kU2:      width = 2; isUnsigned = true;  return true;
+        case mono::kI4:      width = 4; isUnsigned = false; return true;
+        case mono::kU4:      width = 4; isUnsigned = true;  return true;
+        case mono::kI8:      width = 8; isUnsigned = false; return true;
+        case mono::kU8:      width = 8; isUnsigned = true;  return true;
         default:
             width = (uint8_t) sizeof(void*); isUnsigned = false; return true;
     }
@@ -157,41 +147,41 @@ ParamSig ClassifyType(const Il2CppType* type, const std::string& ctx) {
 
     p.typeInfo = type;
 
-    switch (type->type) {
-        case kMonoVoid:
+    switch ((unsigned) type->type) {
+        case mono::kVoid:
             p.k = Kind::Void; p.pres = Pres::Number; p.typeName = "void"; return p;
-        case kMonoBoolean:
-        case kMonoChar:
-        case kMonoI1: case kMonoU1: case kMonoI2: case kMonoU2:
-        case kMonoI4: case kMonoU4: case kMonoI8: case kMonoU8:
-        case kMonoI:  case kMonoU:
+        case mono::kBoolean:
+        case mono::kChar:
+        case mono::kI1: case mono::kU1: case mono::kI2: case mono::kU2:
+        case mono::kI4: case mono::kU4: case mono::kI8: case mono::kU8:
+        case mono::kI:  case mono::kU:
             p.k = Kind::I; p.pres = Pres::Number;
             IntegralTraits(type, p.width, p.isUnsigned);
             p.typeName = TypeNameOf(type);
             return p;
-        case kMonoPtr:
-        case kMonoFnPtr:
-        case kMonoSentinel:
+        case mono::kPtr:
+        case mono::kFnPtr:
+        case mono::kSentinel:
             p.k = Kind::I; p.pres = Pres::Number;
             p.width = (uint8_t) sizeof(void*);
             p.typeName = TypeNameOf(type);
             return p;
-        case kMonoR4:
+        case mono::kR4:
             p.k = Kind::F; p.pres = Pres::Number; p.width = 4; p.typeName = "float"; return p;
-        case kMonoR8:
+        case mono::kR8:
             p.k = Kind::D; p.pres = Pres::Number; p.width = 8; p.typeName = "double"; return p;
-        case kMonoString:
+        case mono::kString:
             p.k = Kind::I; p.pres = Pres::String;
             p.width = (uint8_t) sizeof(void*);
             p.typeName = "string"; return p;
-        case kMonoObject:
-        case kMonoClass:
-        case kMonoSzArray: case kMonoArray:
-        case kMonoGenericInst:
+        case mono::kObject:
+        case mono::kClass:
+        case mono::kSzArray: case mono::kArray:
+        case mono::kGenericInst:
             p.k = Kind::I; p.pres = Pres::Object;
             p.width = (uint8_t) sizeof(void*);
             p.typeName = TypeNameOf(type); return p;
-        case kMonoValueType: {
+        case mono::kValueType: {
             Il2CppClass* k = il2cpp::api.class_from_il2cpp_type(type);
             if (k == nullptr)
                 throw std::runtime_error("cannot resolve value type class in " + ctx);
@@ -211,8 +201,8 @@ ParamSig ClassifyType(const Il2CppType* type, const std::string& ctx) {
             }
             return ClassifyValueClass(k, ctx);
         }
-        case kMonoVar:
-        case kMonoMVar:
+        case mono::kVar:
+        case mono::kMVar:
             throw std::runtime_error(
                 "unresolved generic parameter in " + ctx +
                 " (use the method of a concrete generic type)");
@@ -252,6 +242,19 @@ std::string PrettySignature(const MethodInfo* info) {
     }
     s += ")";
     return s;
+}
+
+ParamSig ReturnSigOf(const SigInfo& sig) {
+    ParamSig r;
+    r.k = sig.ret;
+    r.pres = sig.retPres;
+    r.typeName = sig.retTypeName;
+    r.typeInfo = sig.retTypeInfo;
+    r.width = sig.retWidth;
+    r.isUnsigned = false;
+    r.structKlass = sig.retStructKlass;
+    r.structSize = sig.retStructSize;
+    return r;
 }
 
 SigInfo ClassifyMethod(const MethodInfo* info) {

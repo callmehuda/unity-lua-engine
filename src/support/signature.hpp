@@ -82,6 +82,10 @@ inline std::string DescribeKinds(const SigInfo& sig) {
 // cannot be expressed through the bridge grid.
 SigInfo ClassifyMethod(const il2cpp::MethodInfo* info);
 
+// Classified view of a method's return value (used by hook overrides / call
+// marshalling to reuse the ParamSig-based conversion helpers).
+ParamSig ReturnSigOf(const SigInfo& sig);
+
 // Classify a single type. Used for fields as well.
 // `ctx` is used for error messages.
 ParamSig ClassifyType(const il2cpp::Il2CppType* type, const std::string& ctx);

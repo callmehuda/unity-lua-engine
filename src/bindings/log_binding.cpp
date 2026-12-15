@@ -1,21 +1,39 @@
+// ---------------------------------------------------------------------------
+// Logging bindings:
+//   log.i/w/e/d/v(fmt, ...)   printf-style formatting with Lua values
+//   log.raw(tag, fmt, ...)    explicit logcat tag
+//   log.set_tag(t)            change the default tag ("UnityLua")
+//   log.set_file(path, also_logcat)  append everything to a file
+//   log.close_file() / log.file_path() / log.has_file()
+//   print(...)                -> logcat (and file, when open)
+//   Lua namespace             engine info & reload control
+// When a file is open, log.*, print(), script error reports and engine
+// diagnostics all land in the file (mirrored to logcat unless
+// also_logcat = false).
+// ---------------------------------------------------------------------------
 #include "bindings.hpp"
 
-#include <android/log.h>
 #include <cinttypes>
 #include <cstdarg>
 #include <cstring>
 
+#include "support/log.hpp"
+
 namespace ule::bindings {
 
-static std::string g_logTag = "UnityLua";
+namespace {
+
+std::string g_logTag = "UnityLua";
 
 // ---------------------------------------------------------------------------
 // %-style formatting with Lua values (log.i("x=%d y=%s", 42, "hi"))
 // Supported: %d %i %u %f %g %e %x %p %s %%
 // ---------------------------------------------------------------------------
-static std::string FormatLua(const char* fmt, sol::variadic_args va,
-                             sol::this_state ts) {
+std::string FormatLua(const char* fmt, sol::variadic_args va, sol::this_state ts) {
     sol::state_view lua(ts);
+    auto tostring = [&](sol::object o) {
+        return lua["tostring"](o).get<std::string>();
+    };
     std::string out;
     size_t argi = 0;
     for (const char* p = fmt; *p; ++p) {
@@ -23,56 +41,58 @@ static std::string FormatLua(const char* fmt, sol::variadic_args va,
         const char* q = p + 1;
         if (*q == '%') { out.push_back('%'); p = q; continue; }
         while (*q && strchr("-+ #0123456789.", *q)) ++q;   // flags/width/prec
-        char conv = *q;
+        const char conv = *q;
         if (!conv) break;   // dangling '%'
         p = q;              // outer ++p moves past the conversion
         if (argi >= va.size()) continue;   // more specs than args
         sol::object o = va[argi++];
+        char buf[64];
         switch (conv) {
-            case 'd': case 'i': case 'u': {
+            case 'd': case 'i': case 'u':
                 if (o.is<bool>()) out += std::to_string(o.as<bool>() ? 1 : 0);
                 else if (o.get_type() == sol::type::number)
                     out += std::to_string(o.as<int64_t>());
-                else out += lua["tostring"](o).get<std::string>();
+                else out += tostring(o);
                 break;
-            }
             case 'f': case 'g': case 'e': {
-                char buf[64];
                 double d = (o.get_type() == sol::type::number) ? o.as<double>() : 0.0;
                 snprintf(buf, sizeof(buf),
                          conv == 'f' ? "%f" : (conv == 'g' ? "%g" : "%e"), d);
                 out += buf;
                 break;
             }
-            case 'x': {
-                char buf[32];
+            case 'x':
                 snprintf(buf, sizeof(buf), "%" PRIx64,
                          (o.get_type() == sol::type::number) ? o.as<int64_t>() : 0);
                 out += buf;
                 break;
-            }
-            case 'p': {
-                char buf[32];
+            case 'p':
                 snprintf(buf, sizeof(buf), "%p",
                          (o.get_type() == sol::type::number)
                              ? (void*) (uintptr_t) o.as<int64_t>() : nullptr);
                 out += buf;
                 break;
-            }
             case 's':
             default:
-                out += lua["tostring"](o).get<std::string>();
+                out += tostring(o);
                 break;
         }
     }
     return out;
 }
 
+void WriteTagged(int prio, const std::string& msg) {
+    if (g_logTag == ULE_LOG_TAG) {
+        ule::log::WriteLine(prio, msg.c_str());   // unified sink (file aware)
+    } else {
+        // custom tag: logcat directly (per-tag filtering is a logcat concept)
+        __android_log_print(prio, g_logTag.c_str(), "%s", msg.c_str());
+    }
+}
+
 #define ULE_LOG_FN(lname, prio)                                                \
-    static void Log_##lname(const char* fmt, sol::variadic_args va,             \
-                            sol::this_state ts) {                              \
-        std::string msg = FormatLua(fmt, va, ts);                              \
-        __android_log_print(prio, g_logTag.c_str(), "%s", msg.c_str());        \
+    void Log_##lname(const char* fmt, sol::variadic_args va, sol::this_state ts) { \
+        WriteTagged(prio, FormatLua(fmt, va, ts));                             \
     }
 
 ULE_LOG_FN(v, ANDROID_LOG_VERBOSE)
@@ -80,6 +100,8 @@ ULE_LOG_FN(d, ANDROID_LOG_DEBUG)
 ULE_LOG_FN(i, ANDROID_LOG_INFO)
 ULE_LOG_FN(w, ANDROID_LOG_WARN)
 ULE_LOG_FN(e, ANDROID_LOG_ERROR)
+
+} // namespace
 
 void OpenLog(sol::state& lua) {
     sol::table log = lua.create_table("log");
@@ -96,15 +118,27 @@ void OpenLog(sol::state& lua) {
     log.set_function("w", &Log_w);
     log.set_function("e", &Log_e);
     // explicit tag + printf style
-    log.set_function("raw", [](const char* tag, const char* fmt, sol::variadic_args va,
-                               sol::this_state ts) {
-        std::string msg = FormatLua(fmt, va, ts);
-        __android_log_print(ANDROID_LOG_INFO, tag, "%s", msg.c_str());
+    log.set_function("raw", [](const char* tag, const char* fmt,
+                               sol::variadic_args va, sol::this_state ts) {
+        __android_log_print(ANDROID_LOG_INFO, tag, "%s",
+                            FormatLua(fmt, va, ts).c_str());
     });
 
     // configurable tag (default "UnityLua")
     log.set_function("set_tag", [](const char* t) { g_logTag = t; });
     log.set_function("get_tag", []() { return g_logTag; });
+
+    // ---- file logging ------------------------------------------------------
+    log.set_function("set_file", [](const char* path, std::optional<bool> alsoLogcat) {
+        return ule::log::SetFile(path, alsoLogcat.value_or(true));
+    });
+    log.set_function("close_file", []() { ule::log::CloseFile(); });
+    log.set_function("file_path", [](sol::this_state ts) -> sol::object {
+        sol::state_view lua2(ts);
+        const char* p = ule::log::FilePath();
+        return *p ? sol::make_object(lua2, std::string(p)) : sol::lua_nil;
+    });
+    log.set_function("has_file", []() { return ule::log::FileOpen(); });
 }
 
 void OpenAll(sol::state& lua) {
@@ -114,7 +148,8 @@ void OpenAll(sol::state& lua) {
     OpenUnity(lua);
     OpenHooking(lua);
 
-    // full multi-arg print -> logcat INFO (tab separated like stock print)
+    // full multi-arg print -> logcat INFO (tab separated like stock print),
+    // appended to the log file when one is open
     lua.set_function("print", [](sol::variadic_args va, sol::this_state ts) {
         sol::state_view lua2(ts);
         std::string msg;
@@ -122,7 +157,7 @@ void OpenAll(sol::state& lua) {
             if (i) msg += "\t";
             msg += lua2["tostring"](va[i]).get<std::string>();
         }
-        __android_log_print(ANDROID_LOG_INFO, g_logTag.c_str(), "%s", msg.c_str());
+        ule::log::WriteLine(ANDROID_LOG_INFO, msg.c_str());
     });
 
     // engine namespace

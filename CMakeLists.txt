@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(UnityLua
-    VERSION 1.1.1
+    VERSION 1.2.0
     DESCRIPTION "Universal Lua scripting engine for Unity IL2CPP Android games"
     LANGUAGES C CXX ASM)
 
@@ -44,23 +44,36 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/deps.cmake)
 add_library(unitylua SHARED
     # support layer
     src/support/types.hpp
+    src/support/mono_types.hpp
+    src/support/log.hpp
+    src/support/log.cpp
     src/support/il2cpp_api.hpp
     src/support/il2cpp_api.cpp
     src/support/signature.hpp
     src/support/signature.cpp
     src/support/ffi_bridge.hpp
     src/support/ffi_bridge.cpp
+    src/support/ffi_types.cpp
     # engine core
     src/engine/engine.hpp
     src/engine/engine.cpp
+    src/engine/hook_registry.cpp
+    src/engine/watcher.cpp
     src/engine/entry.cpp
     # lua bindings
     src/bindings/bindings.hpp
+    src/bindings/common.hpp
     src/bindings/log_binding.cpp
+    src/bindings/value_conv.cpp
+    src/bindings/field_access.cpp
+    src/bindings/invoke.cpp
     src/bindings/reflection.cpp
     src/bindings/math_types.cpp
+    src/bindings/unity_core.hpp
+    src/bindings/unity_core.cpp
     src/bindings/unity.cpp
     src/bindings/hooking.cpp
+    src/bindings/hook_api.cpp
 )
 
 set_target_properties(unitylua PROPERTIES
@@ -113,3 +126,7 @@ if(CMAKE_STRIP)
 endif()
 
 install(TARGETS unitylua LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+
+if(ULE_BUILD_EXAMPLES)
+    install(DIRECTORY examples/ DESTINATION ${CMAKE_INSTALL_DATADIR}/unitylua/examples)
+endif()

@@ -30,6 +30,21 @@
 namespace ule {
 
 // ---------------------------------------------------------------------------
+// ffi_type machinery (implemented in ffi_types.cpp)
+// ---------------------------------------------------------------------------
+
+// ffi_type for the static math HFA kinds (V2/V3/V4), nullptr otherwise.
+ffi_type* MathFfiType(Kind k);
+
+// Synthesized (and cached) ffi_type for an il2cpp value-type class,
+// nullptr when the layout cannot be expressed.
+ffi_type* StructFfiTypeFor(il2cpp::Il2CppClass* klass);
+
+// ffi_type for a classified parameter/return (nullptr when the parameter
+// cannot be expressed -> the hook/call must be refused).
+ffi_type* FfiTypeOfParam(const ParamSig& p);
+
+// ---------------------------------------------------------------------------
 // HookData: one entry per installed hook (survives Lua state reloads).
 // ---------------------------------------------------------------------------
 struct HookData {
@@ -39,6 +54,7 @@ struct HookData {
     void* glossHandle{};     // GHook returned by GlossHook()
 
     SigInfo sig;
+    ParamSig retSig;         // preclassified return (hot-path: overrides)
 
     // libffi machinery (stable storage, built once at install time)
     ffi_cif cif{};
@@ -69,14 +85,6 @@ struct HookOutcome {
 
 // Implemented in the Lua-facing layer (bindings/hooking.cpp); never throws.
 HookOutcome RunHookCallback(HookData* hd, void** avalue);
-
-// ---------------------------------------------------------------------------
-// ffi_type machinery
-// ---------------------------------------------------------------------------
-
-// ffi_type for a classified parameter/return (nullptr when the parameter
-// cannot be expressed -> the hook/call must be refused). Cached per class.
-ffi_type* FfiTypeOfParam(const ParamSig& p);
 
 // Builds hd->cif / argTypes / retType from hd->sig. Returns false + logs on
 // unsupported signatures (ffi_prep_cif failure, oversized struct, ...).

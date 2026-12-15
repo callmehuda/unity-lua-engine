@@ -52,6 +52,11 @@ constexpr const char* KindName(Kind k) {
     return "?";
 }
 
+// Guard against absurdly large struct args/returns (stack blow-up
+// protection); real game value types stay far below this.
+inline constexpr uint32_t kMaxStructSize = 1024;
+inline constexpr uint32_t MaxStructSize() { return kMaxStructSize; }
+
 // Untyped argument/return cell used between the (compile-time typed) bridges
 // and the (runtime typed) Lua layer.
 struct Variant {

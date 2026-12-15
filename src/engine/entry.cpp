@@ -15,7 +15,6 @@
 //   5. engine attaches to il2cpp, builds the Lua world, runs init.lua and
 //      enters the hot-reload watch loop
 // ---------------------------------------------------------------------------
-#include <android/log.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -26,11 +25,7 @@
 #include "support/bnm_all.hpp"
 #include "engine/engine.hpp"
 #include "support/il2cpp_api.hpp"
-
-#define TAG "UnityLua"
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#include "support/log.hpp"
 
 namespace ule {
 
