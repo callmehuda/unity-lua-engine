@@ -63,15 +63,46 @@ struct HookData {
     void* callable{};                    // closure entry (installed by GlossHook)
     ffi_closure* closure{};
 
-    // Lua side (guarded by the engine's Lua mutex); -1 == LUA_NOREF
+    // Lua side (guarded by the engine's Lua mutex); -1 == LUA_NOREF.
+    // All refs are reset whenever the Lua state is (re)built.
     int callbackRef{-1};      // registry ref in the live Lua state
     int ctxRef{-1};           // reusable ctx table ref
+
+    // ctx.args dirty tracking (v1.3): a proxy table with __index/__newindex/
+    // __len closures over an internal values table; user writes mark the
+    // touched indices in the dirty table so the write-back only marshals
+    // arguments the callback actually modified.
+    int argsRef{-1};          // proxy table handed out as ctx.args
+    int valuesRef{-1};        // real argument values (raw)
+    int dirtyRef{-1};         // 1-based index -> true for modified args
+
+    // Special modes (v1.3):
+    bool traceMode{false};    // closure logs args/ret/timing itself (no Lua state)
+    bool dispatchMode{false}; // closure runs the main-thread dispatcher tick
+    void* instanceFilter{};   // when set: only ctx.this == filter takes the
+                              // special path; every other instance forwards
+                              // to the original untouched (used by the frame
+                              // driver and the MonoBehaviour bridge)
+
+    // trace options (traceMode only)
+    bool traceArgs{true};
+    bool traceRet{true};
+    bool traceTiming{true};
+    uint64_t traceLimit{0};   // 0 = unlimited
 
     std::atomic<bool> active{false};
     uint64_t callCount{0};
 
     // error throttling
     uint64_t errCount{0};
+};
+
+// Trace options for InstallTraceHook.
+struct TraceOptions {
+    bool logArgs{true};
+    bool logRet{true};
+    bool logTiming{true};
+    uint64_t limit{0};        // stop tracing after N calls (0 = unlimited)
 };
 
 // Result of running a Lua hook callback.
@@ -89,6 +120,17 @@ HookOutcome RunHookCallback(HookData* hd, void** avalue);
 // Builds hd->cif / argTypes / retType from hd->sig. Returns false + logs on
 // unsupported signatures (ffi_prep_cif failure, oversized struct, ...).
 bool BuildCif(HookData* hd);
+
+// ---------------------------------------------------------------------------
+// Slot value formatting / reading for the trace mode (no Lua involved).
+// Implemented in ffi_bridge.cpp; used by FfiClosureBind's trace branch.
+// ---------------------------------------------------------------------------
+namespace trace {
+// Append a short, human-readable rendering of one argument slot.
+void FormatSlot(const ParamSig& ps, void* slot, std::string& out);
+// Append a rendering of the return slot after ffi_call.
+void FormatRetSlot(const SigInfo& sig, void* ret, std::string& out);
+} // namespace trace
 
 // ---------------------------------------------------------------------------
 // Hook installation / removal (GlossHook + closure lifecycle)

@@ -90,7 +90,10 @@ void RegisterHookApi(sol::state& lua) {
     lua.set_function("unhook_all", []() {
         Engine& e = Engine::Get();
         for (auto& [id, hd] : e.HooksById())
-            if (hd->active.load()) e.UnhookById(hd->id);
+            if (hd->active.load())
+                // bulk API: user hooks only - trace/driver hooks stay alive
+                // (untrace() / t:stop() for traces)
+                if (!hd->traceMode && !hd->dispatchMode) e.UnhookById(hd->id);
     });
 
     lua.set_function("hooks", [](sol::this_state ts) {
@@ -103,6 +106,8 @@ void RegisterHookApi(sol::state& lua) {
             row["active"] = hd->active.load();
             row["calls"] = hd->callCount;
             row["errors"] = hd->errCount;
+            row["trace"] = hd->traceMode;
+            row["driver"] = hd->dispatchMode;
             t[t.size() + 1] = row;
         }
         return t;

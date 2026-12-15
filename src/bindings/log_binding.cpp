@@ -135,10 +135,41 @@ void OpenLog(sol::state& lua) {
     log.set_function("close_file", []() { ule::log::CloseFile(); });
     log.set_function("file_path", [](sol::this_state ts) -> sol::object {
         sol::state_view lua2(ts);
-        const char* p = ule::log::FilePath();
-        return *p ? sol::make_object(lua2, std::string(p)) : sol::lua_nil;
+        std::string p = ule::log::FilePath();   // by value (thread-safe)
+        return p.empty() ? sol::lua_nil : sol::make_object(lua2, p);
     });
     log.set_function("has_file", []() { return ule::log::FileOpen(); });
+
+    // ---- in-memory history + listeners --------------------------------------
+    // log.history(limit) -> array of the most recent lines (oldest first)
+    log.set_function("history", [](sol::this_state ts,
+                                    std::optional<lua_Integer> limit) {
+        sol::state_view lua2(ts);
+        std::vector<std::string> lines =
+            ule::log::History((size_t) limit.value_or(50));
+        sol::table t = lua2.create_table();
+        for (auto& l : lines) t.add(std::move(l));
+        return t;
+    });
+    // log.on_log(function(level_letter, message) ... end) -> listener id (or nil)
+    log.set_function("on_log", [](sol::function fn) -> sol::object {
+        sol::this_state ts = fn.lua_state();
+        sol::state_view lua2(ts);
+        uint64_t id = ule::log::AddListener(
+            [fn](char level, const std::string& msg) mutable {
+                sol::protected_function pfn = fn;
+                auto res = pfn(std::string(1, level), msg);
+                if (!res.valid()) {
+                    sol::error err = res;
+                    LOGE("[log.on_log] listener error: %s", err.what());
+                }
+            });
+        return id ? sol::make_object(lua2, (lua_Integer) id) : sol::lua_nil;
+    });
+    // log.off_log(id) -> bool
+    log.set_function("off_log", [](lua_Integer id) {
+        return ule::log::RemoveListener((uint64_t) id);
+    });
 }
 
 void OpenAll(sol::state& lua) {
@@ -147,6 +178,11 @@ void OpenAll(sol::state& lua) {
     OpenReflection(lua);
     OpenUnity(lua);
     OpenHooking(lua);
+    OpenIntrospection(lua);
+    OpenJni(lua);
+    OpenTrace(lua);
+    OpenDispatchBinding(lua);
+    OpenUtilModules(lua);
 
     // full multi-arg print -> logcat INFO (tab separated like stock print),
     // appended to the log file when one is open

@@ -25,7 +25,11 @@ namespace ule::il2cpp {
     using Il2CppDomain     = BNM::IL2CPP::Il2CppDomain;    \
     using Il2CppException  = BNM::IL2CPP::Il2CppException; \
     using Il2CppString     = BNM::IL2CPP::Il2CppString;    \
-    using Il2CppThread     = BNM::IL2CPP::Il2CppThread;
+    using Il2CppThread     = BNM::IL2CPP::Il2CppThread;    \
+    using Il2CppArray      = BNM::IL2CPP::Il2CppArray;     \
+    using Il2CppArraySize  = BNM::IL2CPP::Il2CppArraySize; \
+    using Il2CppImage      = BNM::IL2CPP::Il2CppImage;     \
+    using Il2CppAssembly   = BNM::IL2CPP::Il2CppAssembly;
 
 ULE_IL2CPP_TYPES
 #undef ULE_IL2CPP_TYPES
@@ -65,6 +69,12 @@ struct Api {
     // static fields
     void          (*field_static_get_value)(const FieldInfo*, void*);
     void          (*field_static_set_value)(const FieldInfo*, void*);
+    // ---- introspection / arrays (optional; resolved with ULE_SYM_OPT) ----
+    // arrays of a single element class (int[], string[], SomeClass[] ...)
+    Il2CppArray*  (*array_new)(Il2CppClass* elementClass, size_t length);
+    // GC write barrier for object array element stores; may be null on
+    // builds that do not export it (callers fall back to a plain store)
+    void          (*array_setref)(Il2CppArray*, size_t index, void* value);
 };
 
 extern Api api;
@@ -81,6 +91,12 @@ void* WaitForLibrary(const char* soname, uint32_t timeoutMs);
 // UTF-16 (il2cpp) <-> UTF-8 string conversion.
 std::string ToUtf8(const Il2CppString* s);
 Il2CppString* NewString(const std::string& utf8);
+
+// Load base of libil2cpp.so in this process (for RVA <-> address math).
+// Resolved lazily via dladdr on a known symbol; 0 until Init() ran.
+uintptr_t ModuleBase();
+// Turn an RVA (as printed by dumpers) back into a live address.
+uintptr_t AddressFromRva(uintptr_t rva);
 
 // True when the current thread is attached to the il2cpp runtime.
 bool IsThreadAttached();

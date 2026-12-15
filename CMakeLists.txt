@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(UnityLua
-    VERSION 1.2.0
+    VERSION 1.3.0
     DESCRIPTION "Universal Lua scripting engine for Unity IL2CPP Android games"
     LANGUAGES C CXX ASM)
 
@@ -54,10 +54,13 @@ add_library(unitylua SHARED
     src/support/ffi_bridge.hpp
     src/support/ffi_bridge.cpp
     src/support/ffi_types.cpp
+    src/support/jni.hpp
+    src/support/jni.cpp
     # engine core
     src/engine/engine.hpp
     src/engine/engine.cpp
     src/engine/hook_registry.cpp
+    src/engine/dispatcher.cpp
     src/engine/watcher.cpp
     src/engine/entry.cpp
     # lua bindings
@@ -74,6 +77,13 @@ add_library(unitylua SHARED
     src/bindings/unity.cpp
     src/bindings/hooking.cpp
     src/bindings/hook_api.cpp
+    src/bindings/introspection.cpp
+    src/bindings/jni_binding.cpp
+    src/bindings/trace_api.cpp
+    src/bindings/dispatch_binding.cpp
+    src/bindings/json_core.hpp
+    src/bindings/json_core.cpp
+    src/bindings/util_binding.cpp
 )
 
 set_target_properties(unitylua PROPERTIES

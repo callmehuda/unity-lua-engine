@@ -117,6 +117,80 @@ void RegisterRefType(sol::state& lua) {
 }
 
 // ---------------------------------------------------------------------------
+// ctx.args proxy machinery (v1.3): the table handed to Lua scripts is EMPTY;
+// reads/writes/length go through metamethod closures over an internal values
+// table, and writes additionally mark the touched index in a dirty table.
+// The write-back later marshals ONLY dirty indices - unmodified arguments
+// skip ToVariant/WriteBackSlot entirely (hot-path win for hooks that just
+// observe, and no accidental clobbering of untouched struct slots).
+// ---------------------------------------------------------------------------
+namespace {
+
+int ArgsIndex(lua_State* L) {
+    // t[k] -> values[k]        (upvalue 1: values table)
+    lua_pushvalue(L, 2);                              // k
+    lua_rawget(L, lua_upvalueindex(1));
+    return 1;
+}
+
+int ArgsNewindex(lua_State* L) {
+    // t[k] = v -> values[k] = v; dirty[k] = true
+    // upvalue 1: values table, upvalue 2: dirty table
+    lua_rawset(L, lua_upvalueindex(1));               // pops v
+    lua_pushvalue(L, 2);                              // k (still on stack)
+    lua_pushboolean(L, 1);
+    lua_rawset(L, lua_upvalueindex(2));
+    return 0;
+}
+
+int ArgsLen(lua_State* L) {
+    lua_pushinteger(L, (lua_Integer) lua_rawlen(L, lua_upvalueindex(1)));
+    return 1;
+}
+
+// Build (once per Lua state per hook) the proxy/values/dirty trio + refs.
+void EnsureArgsTables(HookData* hd, lua_State* L) {
+    if (hd->argsRef != LUA_NOREF && hd->valuesRef != LUA_NOREF &&
+        hd->dirtyRef != LUA_NOREF)
+        return;
+    // values
+    lua_createtable(L, 8, 0);
+    hd->valuesRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    // dirty
+    lua_createtable(L, 0, 4);
+    hd->dirtyRef = luaL_ref(L, LUA_REGISTRYINDEX);
+    // proxy (empty) + metatable
+    lua_createtable(L, 0, 2);
+    lua_newtable(L);                                    // mt
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->valuesRef);
+    lua_pushcclosure(L, &ArgsIndex, 1);
+    lua_setfield(L, -2, "__index");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->valuesRef);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->dirtyRef);
+    lua_pushcclosure(L, &ArgsNewindex, 2);
+    lua_setfield(L, -2, "__newindex");
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->valuesRef);
+    lua_pushcclosure(L, &ArgsLen, 1);
+    lua_setfield(L, -2, "__len");
+    lua_setmetatable(L, -2);
+    hd->argsRef = luaL_ref(L, LUA_REGISTRYINDEX);
+}
+
+// Clear the dirty table for the next call. Removing the CURRENT key during
+// traversal is allowed by lua_next semantics ("may clear existing fields").
+void ClearDirtyTable(lua_State* L, int dirtyIdx) {
+    lua_pushnil(L);
+    while (lua_next(L, dirtyIdx)) {
+        lua_pop(L, 1);                    // drop the value; key on top
+        lua_pushvalue(L, -1);             // copy of the key
+        lua_pushnil(L);
+        lua_rawset(L, dirtyIdx);          // dirty[k] = nil
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
 // Slot marshalling (ffi argument slots are packed: sized access only!)
 // ---------------------------------------------------------------------------
 
@@ -134,6 +208,8 @@ void CountError(HookData* hd, bool periodic, const char* fmt, ...) {
     va_end(ap);
     LOGE("%s", buf);
 }
+
+} // namespace
 
 // Push a typed argument (ffi slot -> Lua value) into the Lua stack.
 void PushSlotArg(sol::state_view lua, const ParamSig& ps, void* slot) {
@@ -265,7 +341,6 @@ bool WriteBackSlot(HookData* hd, sol::state_view lua, const ParamSig& ps,
     return true;
 }
 
-} // namespace
 
 } // namespace ule::bindings
 
@@ -293,6 +368,9 @@ HookOutcome RunHookCallback(HookData* hd, void** avalue) {
     if (!L || !hd->active.load(std::memory_order_acquire) ||
         hd->callbackRef == LUA_NOREF)
         return out;
+    // special modes are handled entirely by the closure (trace logging /
+    // dispatcher tick); they never run a Lua callback
+    if (hd->traceMode || hd->dispatchMode) return out;
 
     const SigInfo& sig = hd->sig;
     const size_t argBase = sig.hasThis ? 1 : 0;
@@ -323,12 +401,20 @@ HookOutcome RunHookCallback(HookData* hd, void** avalue) {
     }
     RawSetField(L, ctx, "this");
 
-    // ctx.args (typed; struct arguments are boxed)
-    lua_createtable(L, (int) declCount, 0);
+    // ctx.args: reusable proxy/values/dirty trio (see the proxy machinery
+    // block above). Values are refreshed raw; reads inside the callback go
+    // through __index, writes through __newindex (which marks dirty).
+    EnsureArgsTables(hd, L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->valuesRef);
+    const int valuesIdx = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->dirtyRef);
+    const int dirtyIdx = lua_gettop(L);
+    ClearDirtyTable(L, dirtyIdx);
     for (size_t i = 0; i < declCount; ++i) {
         PushSlotArg(lua, sig.params[i], avalue[argBase + i]);
-        lua_seti(L, -2, (int) i + 1);
+        lua_rawseti(L, valuesIdx, (int) i + 1);
     }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, hd->argsRef);
     RawSetField(L, ctx, "args");
 
     lua_pushboolean(L, 0);
@@ -391,20 +477,47 @@ HookOutcome RunHookCallback(HookData* hd, void** avalue) {
     }
 
     // --- write back modified arguments --------------------------------------
+    //
+    // Dirty-only: when ctx.args is still our proxy table, marshal ONLY the
+    // indices the callback actually wrote (lua __newindex marks them). If a
+    // script replaced ctx.args with its own table (legacy path), fall back
+    // to the old write-back-everything-non-nil behaviour.
     RawGetField(L, ctx, "args");
     if (lua_istable(L, -1)) {
         const int argsTable = lua_gettop(L);
-        for (size_t i = 0; i < declCount; ++i) {
-            const ParamSig& ps = sig.params[i];
-            void* slot = avalue[argBase + i];
-            lua_geti(L, argsTable, (int) i + 1);
-            if (!slot || lua_isnil(L, -1)) {   // untouched argument
+        lua_rawgeti(L, LUA_REGISTRYINDEX, hd->argsRef);
+        const bool proxyIntact = lua_rawequal(L, -1, argsTable) == 1;
+        lua_pop(L, 1);
+        if (proxyIntact) {
+            for (size_t i = 0; i < declCount; ++i) {
+                const ParamSig& ps = sig.params[i];
+                void* slot = avalue[argBase + i];
+                // modified during this call?
+                lua_rawgeti(L, dirtyIdx, (int) i + 1);
+                const bool dirty = !lua_isnil(L, -1);
                 lua_pop(L, 1);
-                continue;
+                if (!dirty || !slot) continue;
+                lua_rawgeti(L, valuesIdx, (int) i + 1);
+                // note: a dirty nil is intentional (nulling an object/string
+                // argument) - WriteBackSlot marshals it; ToVariant reports a
+                // clear error for parameters that cannot be nil
+                sol::object arg(L, -1);
+                WriteBackSlot(hd, lua, ps, slot, arg, i + 1);
+                lua_pop(L, 1);
             }
-            sol::object arg(L, -1);
-            WriteBackSlot(hd, lua, ps, slot, arg, i + 1);
-            lua_pop(L, 1);
+        } else {
+            for (size_t i = 0; i < declCount; ++i) {
+                const ParamSig& ps = sig.params[i];
+                void* slot = avalue[argBase + i];
+                lua_geti(L, argsTable, (int) i + 1);
+                if (!slot || lua_isnil(L, -1)) {   // untouched argument
+                    lua_pop(L, 1);
+                    continue;
+                }
+                sol::object arg(L, -1);
+                WriteBackSlot(hd, lua, ps, slot, arg, i + 1);
+                lua_pop(L, 1);
+            }
         }
     }
 

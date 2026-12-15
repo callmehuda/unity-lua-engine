@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -89,7 +90,15 @@ public:
     // --- hooks ---------------------------------------------------------------
     // Installs (or re-arms) a hook. Returns the hook id, or throws a
     // std::runtime_error with a script-friendly message.
+    // The instanceFilter overload only fires for the given receiver object
+    // (used by the MonoBehaviour bridge); other instances of the same class
+    // forward to the original untouched.
     uint64_t InstallLuaHook(const BNM::MethodBase& method, sol::function callback);
+    uint64_t InstallLuaHook(const BNM::MethodBase& method, sol::function callback,
+                            void* instanceFilter);
+    // Trace-mode hook: no Lua callback; the closure logs the call flow, the
+    // original's real arguments/return values and timing (see ffi_bridge.cpp).
+    uint64_t InstallTraceHook(const BNM::MethodBase& method, const TraceOptions& opts);
     bool UnhookById(uint64_t id);
     void DeactivateAllHooks();
     size_t HookCount();
@@ -100,6 +109,37 @@ public:
 
     // --- deferred work -------------------------------------------------------
     std::atomic<bool> pendingReload{false};
+
+    // --- hot-reload cleanup ----------------------------------------------------
+    // Lua.on_unload(fn): called (pcall-protected, watcher thread, Lua mutex
+    // held) right before the Lua state is destroyed by a hot reload. Lets
+    // scripts close sockets / timers / handles they own.
+    void AddUnloadCallback(sol::function fn);
+    void RunUnloadCallbacks();
+
+    // --- main-thread dispatcher (frame driver) ----------------------------------
+    // The driver hook (dispatchMode closure in ffi_bridge.cpp) calls
+    // RunDispatchTick() once per frame on the Unity main thread:
+    //   * flushes the Lua.run_on_main() queue
+    //   * fires Lua.on_update() handlers
+    //   * runs due Lua.after() timers
+    // The watcher loop uses the degraded tick (main queue + timers only,
+    // coarser cadence) while no frame driver is running.
+    bool RequestDriverStart();
+    void RunDispatchTick();
+    void RunDegradedDispatchTick();
+    // watcher-loop retry (the game may not be ready for AddComponent at
+    // engine start; classes/scenes appear later)
+    void RetryDriverStart();
+    // registration entry points used by the Lua namespace bindings
+    // (bindings/dispatch_binding.cpp); all under the Lua mutex.
+    size_t AddUpdateHandler(sol::function fn);          // returns id (0 = failed)
+    bool RemoveUpdateHandler(size_t id);
+    void QueueMain(sol::function fn);
+    uint64_t AddTimer(double seconds, sol::function fn); // returns timer id
+    bool CancelTimer(uint64_t id);
+    bool HasFrameDriver() const { return frameDriverRunning; }
+    size_t UpdateHandlerCount();
 
 public:
     Engine() = default;
@@ -115,6 +155,34 @@ private:
     std::unordered_map<void*, HookData*> hooksByTarget;
     std::unordered_map<uint64_t, HookData*> hooksById;
     uint64_t nextHookId{1};
+
+    // hot-reload cleanup callbacks (registry refs into the live state)
+    std::vector<int> unloadRefs;
+
+    // dispatcher state (all guarded by luaMutex)
+    struct UpdateHandler { size_t id; int ref; };
+    std::vector<UpdateHandler> updateHandlers;
+    size_t nextUpdateId{1};
+    struct MainQueueItem { int ref; };
+    std::vector<MainQueueItem> mainQueue;
+    struct Timer {
+        uint64_t id;
+        std::chrono::steady_clock::time_point deadline;
+        int ref;
+    };
+    std::vector<Timer> timers;
+    std::vector<Timer> dueTimers;         // scratch buffer (avoids realloc)
+    uint64_t nextTimerId{1};
+    bool frameDriverRunning{false};
+    bool driverStartFailed{false};        // logged once; retried by the watcher
+    bool degradedTickWarned{false};
+
+    // --- frame driver internals (dispatcher.cpp) --------------------------------
+    // Install the dispatchMode hook for a borrowed class's lifecycle method.
+    // Returns 0 on failure (message already logged).
+    uint64_t InstallDispatchHook(const BNM::MethodBase& method, void* instance);
+    void ReactivateDriverAfterReload();
+    HookData* driverHook{};               // null until the first driver install
 };
 
 // implemented in bindings/hooking.cpp; declared in support/ffi_bridge.hpp
@@ -127,5 +195,15 @@ std::string DetectUnityVersion();
 bool EnsureDirectories();
 std::string FindInitLua();
 std::string ReadFileToString(const std::string& path);
+
+// --- borrowed MonoBehaviour classes (dispatcher.cpp) ---------------------------
+// Used by the unity.component bridge (bindings/dispatch_binding.cpp):
+// find a game script class to borrow as a MonoBehaviour host. `requested`
+// may be "" (auto-pick); `avoid` names a class already borrowed (the frame
+// driver's class) or is nullptr. Returns an invalid BNM::Class when nothing
+// usable exists.
+BNM::Class FindBorrowClass(std::string_view requested, const char* avoid);
+// Class name of the active frame driver's borrow ("" when none).
+std::string DriverClassName();
 
 } // namespace ule

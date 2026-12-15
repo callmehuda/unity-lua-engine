@@ -25,11 +25,17 @@ log.i("package=%s unity=%s abi=%s hooks=%d",
 --
 -- Tip: watch logcat with   adb logcat -s UnityLua
 local modules = {
-    "logging_demo",      -- log levels, formatting, file logging
+    "logging_demo",      -- log levels, formatting, file logging, history/on_log
     "reflection_demo",   -- classes, methods, fields, objects, out-params
     "unity_demo",        -- GameObject / Transform sugar, math types
-    "hooking_demo",      -- inspect args, skip original, override returns
+    "hooking_demo",      -- inspect args, skip original, override returns,
+                         -- dirty-only write-back
     "safety_demo",       -- pcall patterns, guarded lookups, safe hooks
+    "introspection_demo",-- assemblies, find_classes, dumps, arrays, typeof
+    "trace_demo",        -- call-flow tracing (args/returns/timing)
+    "timers_demo",       -- run_on_main / on_update / after / on_unload
+    "component_demo",    -- custom MonoBehaviour via unity.component()
+    "webui",             -- local WebUI (JNI nio server + json + fs + console)
     "my_module",         -- multi-file layout with require() + shared state
 }
 

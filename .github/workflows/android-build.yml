@@ -15,7 +15,7 @@ on:
 
 jobs:
   host-test:
-    name: Bridge unit tests (host)
+    name: Bridge + json unit tests (host)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -27,11 +27,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install 'cmake==3.31.6' ninja
 
+      - name: Cache host test deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            tests/ffi_host_test/build/_deps
+            tests/json_host_test/build/_deps
+          key: hosttest-${{ runner.os }}-${{ hashFiles('cmake/libffi.cmake', 'cmake/libffi-android/**') }}
+          restore-keys: |
+            hosttest-${{ runner.os }}-
+
       - name: Configure + run host bridge tests
         run: |
           cmake -B tests/ffi_host_test/build -S tests/ffi_host_test -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build tests/ffi_host_test/build
           ./tests/ffi_host_test/build/ffi_host_test
+
+      - name: Configure + run json host tests
+        run: |
+          cmake -B tests/json_host_test/build -S tests/json_host_test -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build tests/json_host_test/build
+          ./tests/json_host_test/build/json_host_test
 
   build:
     name: Build ${{ matrix.abi }}
@@ -64,6 +80,18 @@ jobs:
           pip install 'cmake==3.31.6' ninja
           cmake --version
           ninja --version
+
+      # FetchContent sources (BNM, Lua, sol2, GlossHook, libffi) are pure
+      # downloads; only the BNM GlobalSettings.hpp content differs per input -
+      # it is identical for both ABIs, so one shared key covers both jobs.
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ matrix.abi }}-${{ hashFiles('cmake/deps.cmake', 'cmake/libffi.cmake', 'cmake/BNM_GlobalSettings.hpp.in', 'cmake/libffi-android/**') }}
+          restore-keys: |
+            deps-${{ runner.os }}-${{ matrix.abi }}-
+            deps-${{ runner.os }}-
 
       - name: Resolve NDK path
         run: |

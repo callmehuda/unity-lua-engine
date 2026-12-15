@@ -38,6 +38,7 @@ re-attach.
 - [Quick start](#quick-start)
 - [Hot reload](#hot-reload)
 - [File logging](#file-logging)
+- [Main-thread scheduling & custom MonoBehaviours](#main-thread-scheduling--custom-monobehaviours)
 - [Lua API reference](#lua-api-reference)
 - [Hooking semantics](#hooking-semantics)
 - [Unity version compatibility](#unity-version-compatibility)
@@ -58,15 +59,47 @@ re-attach.
   children with a compact `obj.position = Vector3(0, 10, 0)` style API.
 - **Math types** — `Vector2/3/4`, `Quaternion`, `Color` userdata with
   arithmetic operators, zero il2cpp round-trips.
-- **Hot reload** — edit `init.lua` (or any module it `require`s) and the whole
-  Lua world restarts cleanly within ~1 second: hooks are quiesced, the old
-  state is closed, scripts re-run.
-- **File logging** — mirror everything (`log.*`, `print()`, script errors,
-  engine diagnostics) into a file on the sdcard, with or without logcat.
+- **Hot reload, whole directory** — edit ANY `.lua` file under the scripts
+  directory (including `require()`'d modules and subdirectories) and the whole
+  Lua world restarts cleanly within ~1 second: hooks are quiesced, `on_unload`
+  callbacks run, the old state is closed, scripts re-run.
+- **File logging + streaming** — mirror everything (`log.*`, `print()`, script
+  errors, engine diagnostics) into a file on the sdcard, with or without
+  logcat; a bounded in-memory ring (`log.history()`) and push listeners
+  (`log.on_log`) feed live consoles (see the WebUI example).
+- **Dirty-only write-back** — hook callbacks only marshal the arguments they
+  actually assigned back into the call; untouched arguments keep their exact
+  original bits (no accidental struct clobbering, less per-call work).
+- **Main-thread scheduling** — `Lua.run_on_main(fn)`, per-frame
+  `Lua.on_update(fn)`, timers `Lua.after(sec, fn)` — driven by a frame driver
+  that borrows a game script class as a MonoBehaviour host, with a watcher
+  fallback while no driver exists.
+- **Custom MonoBehaviours** — `unity.component({ start=..., update=...,
+  fixed_update=..., on_gui=..., on_destroy=... })` attaches Lua lifecycle
+  handlers to a hidden `DontDestroyOnLoad` object, instance-filtered so the
+  game's own instances of the borrowed class are untouched.
+- **Full IL2CPP introspection** — enumerate assemblies/images and classes at
+  runtime (`il2cpp.assemblies/classes/find_classes`), inspect methods with
+  RVAs/offsets and fields with offsets (`cls:dump()`, `:methods_detail()`),
+  dump whole assemblies to a file (`il2cpp.dump()`), generate EmmyLua/LuaLS
+  stubs (`il2cpp.stubs()`), plus `il2cpp.array(cls, tbl)` / `il2cpp.typeof(cls)`
+  for C# APIs that want arrays or `System.Type`.
+- **Call-flow tracing** — `trace(method_or_class, {filter=, limit=})` logs
+  arguments, the ORIGINAL's real return value and per-call timing without any
+  Lua code in the hot path; auto-stops at the limit.
+- **Dynamic JNI** — the `jni` module reaches Java/Android APIs at runtime
+  (`java.net.*`, `java.nio.*`, Toast, Activity, ...) through reflection:
+  JavaVM capture via `JNI_OnLoad` + `JNI_GetCreatedJavaVMs`, app classloader
+  bootstrap through `ActivityThread`, RAII global refs, overload resolution,
+  and `jni.current_activity()`.
+- **Script utilities** — `json` (host-tested encoder/decoder), `fs`
+  (list/mkdir/exists/read/write/...), `memory` (GlossHook memory utilities:
+  `base/section/symbol`, checked reads, permission-toggled writes).
 - **Loader-agnostic entry** — works via `System.loadLibrary`, Zygisk, LGL-style
   injectors or `LD_PRELOAD`; never blocks the main thread.
 - **Production hygiene** — pointer-sized GC handles (Unity 6 ready), RAII
-  object ownership, per-hook error throttling, 16 KB page alignment.
+  object ownership, per-hook error throttling, 16 KB page alignment, CI caches
+  for the dependency downloads.
 
 ## Architecture
 
@@ -136,13 +169,18 @@ Build for a specific Unity era (see
 ULE_UNITY_VER=213 ./build.sh           # Unity 2021.3 target
 ```
 
-Host-side unit tests for the bridge mechanics (struct layout synthesis,
-closure forwarding, write-back, skip/override — no device needed):
+Host-side unit tests (no device needed) — the libffi bridge mechanics
+(struct layout synthesis, closure forwarding, write-back, skip/override) and
+the `json` module (round-trips, escapes, the null-sentinel rules):
 
 ```bash
 cmake -B tests/ffi_host_test/build -S tests/ffi_host_test -G Ninja
 cmake --build tests/ffi_host_test/build
 ./tests/ffi_host_test/build/ffi_host_test
+
+cmake -B tests/json_host_test/build -S tests/json_host_test -G Ninja
+cmake --build tests/json_host_test/build
+./tests/json_host_test/build/json_host_test
 ```
 
 CI runs the same tests and builds both ABIs on every push; tags publish a
@@ -199,12 +237,15 @@ Runnable, commented examples for every subsystem live in
 ## Hot reload
 
 The watcher thread polls every candidate scripts directory (~2.5x/second).
-When `init.lua` changes and stays stable for ~0.8 s:
+Once a world is running it watches **every `.lua` file under the scripts
+directory** — `require()`'d modules, subdirectories, newly created files and
+deletions all count. When a change stays stable for ~0.8 s:
 
-1. all hooks are **soft-disabled** (in-flight calls on game threads finish by
+1. `Lua.on_unload(fn)` callbacks run (scripts close sockets, timers, handles),
+2. all hooks are **soft-disabled** (in-flight calls on game threads finish by
    forwarding through the trampoline untouched),
-2. the Lua state is closed (finalizers free GC handles safely),
-3. a fresh state is created and `init.lua` re-runs.
+3. the Lua state is closed (finalizers free GC handles safely),
+4. a fresh state is created and `init.lua` re-runs.
 
 Hooks are *re-registered* by your script itself — write your `hook(...)` calls
 in `init.lua` (or modules it requires) and reload re-arms them automatically.
@@ -212,7 +253,16 @@ Scripts can also trigger a reload programmatically:
 
 ```lua
 Lua.reload()   -- deferred: the watcher performs it, safe to call from hooks
+
+-- cleanup before the state is torn down (sockets, jni handles, ...):
+Lua.on_unload(function()
+    myServer:close()
+    log.i("goodbye from on_unload")
+end)
 ```
+
+The frame driver (see below) survives reloads: its hidden object persists and
+the dispatcher hook re-arms itself once the new state is live.
 
 ## File logging
 
@@ -244,6 +294,66 @@ The file survives hot reloads (it belongs to the engine, not the Lua state).
 The `io` library is enabled, so scripts may read the log back or write their
 own files next to it.
 
+### History ring & live streaming
+
+Every written line also lands in a bounded in-memory ring (512 lines) and can
+be pushed to listeners — the plumbing a WebUI console needs:
+
+```lua
+local tail = log.history(50)      -- oldest-first array of strings
+for _, line in ipairs(tail) do print(line) end
+
+local id = log.on_log(function(level, message)
+    -- level: "V" "D" "I" "W" "E"; fired from any thread, pcall-protected
+    if level == "E" then push_to_my_webui_clients(message) end
+end)
+log.off_log(id)                  -- stop listening
+```
+
+Listeners registered by scripts are dropped automatically when the Lua world
+reloads (their closures belong to the dying state). `log.file_path() / FilePath()`
+returns by value internally — no dangling `c_str()` after the mutex releases.
+
+## Main-thread scheduling & custom MonoBehaviours
+
+IL2CPP AOT cannot create new types at runtime, so per-frame Lua callbacks are
+driven by **borrowing** an existing game script class: a MonoBehaviour-derived
+class from the game's own assemblies (auto-picked; pass `class=` to override)
+is attached to a hidden `DontDestroyOnLoad` GameObject and its `Update` is
+hooked with an *instance filter* — only the engine's instance takes the Lua
+path, every other instance of that class forwards to the original untouched.
+
+```lua
+Lua.run_on_main(fn)            -- next main-thread tick (safe for Unity APIs)
+local id = Lua.on_update(fn)   -- per frame; Lua.off_update(id) removes it
+Lua.after(2.5, fn)             -- one-shot timer (fractional ok); cancel_timer(id)
+Lua.on_unload(fn)              -- cleanup before a hot reload destroys the state
+Lua.frame_driver()             -- is the frame driver running?
+```
+
+While no driver exists (game not ready yet, or no borrowable class), the
+engine retries from the watcher loop and degrades `run_on_main`/`after` to the
+watcher cadence (~400 ms); `on_update` reports an error instead of silently
+idling.
+
+Custom components work the same way — lifecycle handlers on a borrowed class:
+
+```lua
+local comp = unity.component({
+    -- class = "Game.Spinner",        -- optional: force the borrowed class
+    start       = function(ctx) log.i("started") end,
+    update      = function(ctx) --[[ per frame ]] end,
+    fixed_update= function(ctx) --[[ physics rate ]] end,
+    on_gui      = function(ctx) --[[ IMGUI pass ]] end,
+    on_destroy  = function(ctx) log.i("destroyed") end,
+})
+comp:active(); comp:stop(); comp:destroy()   -- unhook / unhook + remove object
+```
+
+`ctx` is the standard hook ctx; `ctx.this` is the component object. See
+`examples/timers_demo.lua`, `examples/component_demo.lua` and the
+`examples/webui/` starter for complete, commented usage.
+
 ## Lua API reference
 
 ### Globals
@@ -264,6 +374,11 @@ own files next to it.
 | `Lua.version` | Engine version string. |
 | `Lua.info() → {version, package, unity, scripts_dir, hooks, abi}` | Host environment snapshot. |
 | `Lua.reload()` | Request a deferred hot reload. |
+| `Lua.run_on_main(fn)` | Run on the next main-thread tick (driver or fallback). |
+| `Lua.on_update(fn) → id` / `Lua.off_update(id)` | Per-frame handlers (needs the frame driver). |
+| `Lua.after(sec, fn) → id` / `Lua.cancel_timer(id)` | One-shot timers, fractional seconds. |
+| `Lua.on_unload(fn)` | Cleanup hook before a hot reload tears the state down. |
+| `Lua.frame_driver()` | True while the frame driver ticks. |
 | `Lua.package_name()` / `Lua.scripts_dir()` | Quick accessors. |
 
 ### `log` — logging
@@ -276,6 +391,8 @@ own files next to it.
 | `log.set_file(path, also_logcat=true)` | Open the log file (append). Returns `false` when unwritable. |
 | `log.close_file()` | Close it. |
 | `log.file_path()` / `log.has_file()` | Introspection. |
+| `log.history(limit=50) → {line, ...}` | Most recent lines, oldest-first (512-line ring). |
+| `log.on_log(fn) → id` / `log.off_log(id)` | Push listener: `fn(levelLetter, message)`. Dropped on reload. |
 
 ### `Class`
 
@@ -295,6 +412,8 @@ local util = class("Game.Utils")              -- "Ns.Name" also accepted
 | `c:is_valuetype()` / `c:is_enum()` | Kind tests. |
 | `c:parent() → Class?` | Base class. |
 | `c:methods()` / `c:fields()` | Name arrays. |
+| `c:dump() → string` / `c:dump_to(path)` | Il2CppDumper-style class text (fields @offsets, methods @RVAs). |
+| `c:methods_detail()` / `c:fields_detail()` | Structured arrays `{name, rva, address, static, ...}`. |
 
 ### `Method`
 
@@ -302,7 +421,8 @@ local util = class("Game.Utils")              -- "Ns.Name" also accepted
 |---|---|
 | `m.name` / `m.static` / `m.param_count` / `m.signature` / `m.return_type` | Signature info (`m.signature` → `"Single MoveTowards(Vector3, Vector3, Single)"`). |
 | `m:call(...)` / `m(...)`) | Invoke. Instance methods take the object first: `m:call(obj, a, b)`. |
-| `hook(m, fn)` | Hooks accept the same `Method`. |
+| `m:rva()` / `m:address()` / `m:info()` | Code offsets relative to the libil2cpp base / absolute addresses. |
+| `hook(m, fn)` / `trace(m, opts)` | Hooks and traces accept the same `Method`. |
 
 Calls marshal: numbers, strings (UTF-8 ↔ UTF-16), objects, enums,
 `Vector2/3/4`/`Quaternion`/`Color` (userdata or `{x=..}` tables), boxed
@@ -329,6 +449,8 @@ box/unbox transparently.
 | `o:call(name, ...)` | Find-and-call a method on the object's class. |
 | `o:method(name)` / `o:field(name)` | Lookups on the object's class. |
 | `o:get(name)` / `o:set(name, v)` | Property-style sugar: field first, then `get_X()`/`set_X()`. |
+| `o:is_array()` / `o:array_length()` | Array tests (any Il2Cpp array). |
+| `o:array_get(i)` / `o:array_set(i, v)` | 1-based typed element access (GC barrier for reference stores). |
 
 Plus Unity sugar on every object (resolves the transform for components):
 
@@ -370,6 +492,79 @@ end)
 | `r:get_object()` / `r:set_object(obj)` | Box/unbox any value type (e.g. `RaycastHit`). |
 | `r.address()` | Raw address (debugging). |
 
+### `il2cpp` — runtime introspection, dumps & arrays
+
+```lua
+il2cpp.assemblies()                       -- {"Assembly-CSharp", ...}
+il2cpp.class_count([image])               -- all non-system classes / one image
+il2cpp.classes("Assembly-CSharp")         -- full class names of an image
+il2cpp.find_classes("Player", {limit=50}) -- substring search -> {Class, ...}
+
+il2cpp.dump(scripts_dir .. "/dump.cs", { images = {"Assembly-CSharp"} })
+il2cpp.stubs(scripts_dir .. "/stubs.d.lua", { only = "Player" })  -- EmmyLua
+
+local names = il2cpp.array(class("System","String"), { "a", "b" })  -- typed array
+local t     = il2cpp.typeof(SomeClass)      -- System.Type object for calls
+il2cpp.base_address(); il2cpp.rva_to_address(0x1234)
+```
+
+### `trace` — call-flow tracing
+
+```lua
+local t = trace(method, { limit = 20 })                     -- single method
+local t = trace(class,  { filter = "Move|Jump",             -- class: filter required
+                          exclude = {"MoveNext"},
+                          log_args = true, log_ret = true,
+                          log_timing = true })              -- defaults shown
+t:stop(); t:count(); t.active        -- or untrace(t)
+```
+
+`[trace]` lines carry the rendered arguments, the original's real return value
+and per-call milliseconds — rendered by the bridge itself, so tracing works
+even mid-reload and adds no Lua hot-path cost. Traces auto-stop at `limit`.
+
+### `jni` — dynamic Java/Android access
+
+```lua
+jni.available()
+local ServerSocket = jni.class("java.net.ServerSocket")
+local activity = jni.current_activity()          -- UnityPlayer.currentActivity
+
+local sock = ServerSocket:new(8080)              -- ctor overload resolution
+sock:call("close")
+JavaClass.call_static("name", ...) .get_static("f") .set_static("f", v)
+obj:call("name", ...) .get("f") .set("f", v) .to_string() .equals(other)
+```
+
+Marshalling: boolean/number/string/nil/JavaObject/JavaClass; Lua tables become
+Java arrays for array parameters (element type from the signature). The
+JavaVM is captured from `JNI_OnLoad` or `JNI_GetCreatedJavaVMs`; the app
+classloader is resolved through `ActivityThread.currentActivityThread()
+.getApplication().getClassLoader()` (works on every Android ≥ 5). Lua-held
+Java objects are GlobalRefs freed by the userdata's `__gc` — hot reloads
+release them automatically. See `examples/webui/` for a complete
+`java.nio` HTTP server built on this module.
+
+### `json` / `fs` / `memory` — script utilities
+
+```lua
+json.encode({ values = {1, 2, 3}, label = "demo" })  --> '{"label":"demo","values":[1,2,3]}'
+local v, err = json.decode('[1, null, 3]')           -- #v == 3, v[2] == json.null
+-- object nulls drop the key; array nulls keep the json.null sentinel
+
+fs.list(path) fs.mkdir(path) fs.exists(path) fs.is_dir(path)
+fs.read(path) fs.write(path, s) fs.append(path, s) fs.remove(path)
+
+memory.base("libil2cpp.so")            -- load bias
+memory.symbol("libunitylua.so", "x")   -- dlsym'd address
+memory.section(so, ".text")            -- section address
+memory.valid(addr)                     -- maps-checked readability
+memory.read_u8/u16/u32/u64(addr)       -- nil when unmapped
+memory.read_bytes(addr, n)
+memory.write_u8/u16/u32/u64(addr, v)   -- permission-toggled, restored after
+memory.write_bytes(addr, s)  memory.fill(addr, v, n)
+```
+
 ## Hooking semantics
 
 ```lua
@@ -388,9 +583,15 @@ game thread waits):
 | `ctx.id` | Hook id. |
 
 Returning a non-nil value from the callback also overrides the return value.
-Modified arguments (including boxed struct fields and `Ref:set`) are written
-back into the exact ABI slots **before** the original runs — so both the
-original and the caller see your changes.
+
+**Dirty-only write-back (v1.3):** `ctx.args` is a tracked proxy — reading
+`ctx.args[i]` never schedules a write; only assignments
+(`ctx.args[i] = v`, including `ctx.args[i] = nil` to null an object/string
+argument) mark the index dirty, and only dirty indices are marshalled back
+into the exact ABI slots **before** the original runs. Unmodified arguments
+keep their original bits — no clobbering of untouched struct slots, and
+observer-style hooks do zero write-back work. (`Ref:set` on `out`/`ref`
+wrappers always writes through, as before.)
 
 ```lua
 -- skip: make the method do nothing
@@ -451,10 +652,11 @@ target, rebuild with the matching flag:
 
 ```
 src/
-  engine/    entry.cpp        loader-agnostic bootstrap
-             engine.cpp       LuaObject RAII, Lua state lifecycle
-             hook_registry.cpp hook install/uninstall/introspection
-             watcher.cpp      hot-reload watch loop, environment resolution
+  engine/    entry.cpp        loader-agnostic bootstrap (+ JavaVM capture)
+             engine.cpp       LuaObject RAII, Lua state lifecycle, reload
+             hook_registry.cpp hook install/uninstall/introspection (incl. traces)
+             dispatcher.cpp   frame driver, main-thread queue, timers, on_unload
+             watcher.cpp      whole-directory hot-reload loop, degraded ticks
   bindings/  common.hpp       shared conversion / invoke / stack helpers
              value_conv.cpp   Lua <-> il2cpp value conversion core
              field_access.cpp typed field memory access
@@ -462,19 +664,28 @@ src/
              reflection.cpp   Class/Method/Field/Object usertypes
              unity_core.*     per-class method cache + transform resolution
              unity.cpp        GameObject/Transform sugar
-             hooking.cpp      RunHookCallback (the hook hot path) + Ref
+             hooking.cpp      RunHookCallback (hot path) + dirty-only args
              hook_api.cpp     hook()/unhook()/hooks() Lua API
-             log_binding.cpp  log.*, print, Lua namespace, file logging
+             introspection.cpp il2cpp.* module, dumps, arrays, typeof
+             jni_binding.cpp  dynamic JNI reflection module
+             trace_api.cpp    trace()/untrace()
+             dispatch_binding.cpp Lua scheduling + unity.component()
+             json_core.*      json module (host-testable core)
+             util_binding.cpp fs + memory modules
+             log_binding.cpp  log.*, print, Lua namespace, history/on_log
              math_types.cpp   Vector2/3/4, Quaternion, Color userdata
-  support/   il2cpp_api.*     dlsym'd il2cpp C-API table
+  support/   il2cpp_api.*     dlsym'd il2cpp C-API table + module base (RVA math)
              signature.*      runtime signature classifier (SigInfo)
-             ffi_bridge.*     cif building, closure bind, GlossHook install
+             ffi_bridge.*     cif building, closure bind (trace/dispatch modes),
+                              GlossHook install
              ffi_types.cpp    struct ffi_type synthesis from il2cpp layout
-             log.*            unified logcat + file sink
+             jni.*            JavaVM capture, EnvScope, RAII refs, app loader
+             log.*            unified logcat + file sink + history ring
              types.hpp        Kind/Variant core value types
              mono_types.hpp   stable mono type constants
 tests/       ffi_host_test/   host unit tests for the bridge mechanics
-examples/    init.lua + focused, commented example modules
+             json_host_test/  host unit tests for the json module
+examples/    init.lua + focused, commented example modules (+ webui/ starter)
 cmake/       dependency pinning (BNM, GlossHook, libffi, Lua, sol2)
 ```
 

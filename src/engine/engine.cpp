@@ -194,12 +194,37 @@ void Engine::ReloadLuaWorld() {
 
     LOGI("[engine] reloading Lua world...");
     reloading.store(true);
+
+    // 1) let scripts close sockets / timers / handles they own
+    RunUnloadCallbacks();
+    // their log listeners hold refs into the dying state: drop them all
+    ule::log::ClearListeners();
+
+    // 2) soft-off every hook (game threads forward via the trampoline)
     DeactivateAllHooks();
+
+    // 3) dispatcher state: the refs die with the state
+    {
+        std::lock_guard<std::recursive_mutex> g2(luaMutex);
+        updateHandlers.clear();
+        mainQueue.clear();
+        timers.clear();
+        dueTimers.clear();
+    }
+
+    // 4) rebuild the world
     CloseLua();
     InitLua();
+    ReactivateDriverAfterReload();   // the hidden driver object survived
     RunInitScript();
     reloading.store(false);
     LOGI("[engine] reload complete (%zu active hooks)", HookCount());
+}
+
+// Entry used by the ffi_bridge closure (dispatchMode) - declared as
+// ule::RunDispatchTick() in ffi_bridge.cpp.
+void RunDispatchTick() {
+    Engine::Get().RunDispatchTick();
 }
 
 } // namespace ule

@@ -25,6 +25,7 @@
 #include "support/bnm_all.hpp"
 #include "engine/engine.hpp"
 #include "support/il2cpp_api.hpp"
+#include "support/jni.hpp"
 #include "support/log.hpp"
 
 namespace ule {
@@ -127,8 +128,10 @@ extern "C" {
 
 __attribute__((constructor)) static void unitylua_ctor() { ule::Bootstrap(); }
 
-// System.loadLibrary() path
+// System.loadLibrary() path. Also the only reliable JavaVM source when the
+// library is loaded from Java: capture it for the jni module.
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    ule::jni::SetJavaVM(vm);
     ule::Bootstrap();
     return JNI_VERSION_1_6;
 }

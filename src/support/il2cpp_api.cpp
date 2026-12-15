@@ -53,11 +53,49 @@ bool Init(void* handle) {
     ULE_SYM(field_static_set_value, "il2cpp_field_static_set_value");
     ULE_SYM_OPT(type_get_object, "il2cpp_type_get_object");
     ULE_SYM_OPT(method_get_param_name, "il2cpp_method_get_param_name");
+    // introspection / arrays (optional; the introspection module degrades
+    // gracefully when these are stripped)
+    ULE_SYM_OPT(array_new, "il2cpp_array_new");
+    ULE_SYM_OPT(array_setref, "il2cpp_array_setref");
     return ok;
 }
 
 #undef ULE_SYM
 #undef ULE_SYM_OPT
+
+// ---------------------------------------------------------------------------
+// Module base (RVA math)
+// ---------------------------------------------------------------------------
+
+uintptr_t ModuleBase() {
+    static uintptr_t base = []() -> uintptr_t {
+        // dladdr on any il2cpp symbol gives the mapping base of libil2cpp.so.
+        if (api.domain_get) {
+            Dl_info info{};
+            if (dladdr((void*) api.domain_get, &info) && info.dli_fbase)
+                return (uintptr_t) info.dli_fbase;
+        }
+        // last resort: parse the first executable mapping of libil2cpp.so
+        FILE* f = fopen("/proc/self/maps", "r");
+        if (!f) return 0;
+        char line[512];
+        uintptr_t found = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strstr(line, "libil2cpp.so") && strchr(line, 'r')) {
+                found = strtoull(line, nullptr, 16);
+                break;
+            }
+        }
+        fclose(f);
+        return found;
+    }();
+    return base;
+}
+
+uintptr_t AddressFromRva(uintptr_t rva) {
+    uintptr_t base = ModuleBase();
+    return base ? base + rva : 0;
+}
 
 void* WaitForLibrary(const char* soname, uint32_t timeoutMs) {
     const uint64_t start = 0;  // clock via usleep iterations

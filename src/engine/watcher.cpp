@@ -4,11 +4,15 @@
 // ---------------------------------------------------------------------------
 #include "engine.hpp"
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <cstring>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 #include "support/bnm_all.hpp"
 #include "support/log.hpp"
@@ -137,6 +141,14 @@ std::string FindInitLua() {
 
 // ---------------------------------------------------------------------------
 // Watch loop (runs on the bootstrap/watcher thread)
+//
+// v1.3: once a world is running, the watcher covers EVERY .lua file under the
+// active scriptsDir - including require()'d modules - not just init.lua. Any
+// creation, modification or deletion reloads the whole Lua world (scripts
+// share state, so partial reloads are not safe).
+//
+// The loop also drives the degraded dispatcher tick (when no frame driver is
+// running) and retries the frame driver start.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -161,12 +173,36 @@ FileStamp StampFile(const std::string& path) {
     return fs;
 }
 
+// Recursively collect every .lua file under `dir` (require()'d modules can
+// live in subdirectories via package.path). Bounded: depth 8, 1024 files.
+void CollectLuaFiles(const std::string& dir, int depth,
+                     std::unordered_map<std::string, FileStamp>& out) {
+    if (depth > 8 || out.size() > 1024) return;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        if (e->d_name[0] == '.') continue;            // hidden / . / ..
+        std::string full = dir + "/" + e->d_name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            CollectLuaFiles(full, depth + 1, out);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t n = strlen(e->d_name);
+            if (n > 4 && strcmp(e->d_name + n - 4, ".lua") == 0)
+                out[full] = StampFile(full);
+        }
+    }
+    closedir(d);
+}
+
 } // namespace
 
 void Engine::WatchLoop() {
     Engine& e = Engine::Get();
 
-    // stamps of every candidate init.lua
+    // stamps of every candidate init.lua (first-run discovery)
     std::vector<FileStamp> stamps(e.scriptCandidates.size());
     for (size_t i = 0; i < e.scriptCandidates.size(); ++i)
         stamps[i] = StampFile(e.scriptCandidates[i] + "/init.lua");
@@ -178,14 +214,24 @@ void Engine::WatchLoop() {
     std::string pendingPath;         // debounce candidate
     int pendingChecks = 0;
 
+    // full-directory watch state (from the second run on)
+    std::unordered_map<std::string, FileStamp> watched;
+    bool watchedSeeded = false;
+
+    int tick = 0;
+    const int kTickUs = 400 * 1000;
+
     while (true) {
-        usleep(400 * 1000);
+        usleep(kTickUs);
+        ++tick;
 
         // deferred reload (requested from inside Lua)
         if (e.pendingReload.exchange(false)) {
             e.ReloadLuaWorld();
             for (size_t i = 0; i < e.scriptCandidates.size(); ++i)
                 executed[i] = StampFile(e.scriptCandidates[i] + "/init.lua");
+            watched.clear();
+            watchedSeeded = false;
             ranAny = true;
             pendingChecks = 0;
             continue;
@@ -194,22 +240,79 @@ void Engine::WatchLoop() {
         // re-run directory creation attempts until scripts show up
         if (!ranAny) EnsureDirectories();
 
-        // check every candidate for a changed init.lua
+        // degraded dispatcher + driver retry (cheap no-ops when idle)
+        if (e.IsReady() && !e.IsReloading()) {
+            if (!e.HasFrameDriver()) e.RunDegradedDispatchTick();
+            if (tick % 5 == 0) e.RetryDriverStart();
+        }
+
         bool changed = false;
         std::string changedPath;
-        for (size_t i = 0; i < e.scriptCandidates.size(); ++i) {
-            FileStamp now = StampFile(e.scriptCandidates[i] + "/init.lua");
-            if (now != stamps[i]) {
-                stamps[i] = now;
-                if (now.exists && (!ranAny || now != executed[i])) {
+
+        if (!ranAny) {
+            // first-run discovery: wait for a stable init.lua in any candidate
+            for (size_t i = 0; i < e.scriptCandidates.size(); ++i) {
+                FileStamp now = StampFile(e.scriptCandidates[i] + "/init.lua");
+                if (now != stamps[i]) {
+                    stamps[i] = now;
+                    if (now.exists && (!ranAny || now != executed[i])) {
+                        changed = true;
+                        changedPath = e.scriptCandidates[i] + "/init.lua";
+                    }
+                }
+                if (!ranAny && now.exists && executed[i].exists == false) {
                     changed = true;
                     changedPath = e.scriptCandidates[i] + "/init.lua";
                 }
             }
-            // first-time discovery after start
-            if (!ranAny && now.exists && executed[i].exists == false) {
-                changed = true;
-                changedPath = e.scriptCandidates[i] + "/init.lua";
+        } else {
+            // steady state: ANY .lua file under the scripts dir (modules,
+            // subdirectories) + the candidate init.lua files
+            if (!watchedSeeded) {
+                if (!e.scriptsDir.empty()) {
+                    CollectLuaFiles(e.scriptsDir, 0, watched);
+                    watchedSeeded = !watched.empty();
+                }
+                for (size_t i = 0; i < e.scriptCandidates.size(); ++i) {
+                    std::string p = e.scriptCandidates[i] + "/init.lua";
+                    if (watched.find(p) == watched.end())
+                        watched[p] = StampFile(p);
+                }
+                // never treat the seed itself as a change
+                pendingChecks = 0;
+            } else {
+                std::unordered_map<std::string, FileStamp> now;
+                if (!e.scriptsDir.empty()) CollectLuaFiles(e.scriptsDir, 0, now);
+                for (size_t i = 0; i < e.scriptCandidates.size(); ++i) {
+                    std::string p = e.scriptCandidates[i] + "/init.lua";
+                    if (now.find(p) == now.end()) now[p] = StampFile(p);
+                }
+                for (auto& [path, stamp] : now) {
+                    auto prev = watched.find(path);
+                    if (prev == watched.end()) {
+                        changed = true;                 // new file (module added)
+                        changedPath = path;
+                    } else if (prev->second != stamp) {
+                        changed = true;                 // modified
+                        changedPath = path;
+                    }
+                }
+                for (auto& [path, stamp] : watched) {
+                    if (now.find(path) == now.end()) {
+                        changed = true;                 // deleted
+                        changedPath = path;
+                    }
+                }
+                watched.swap(now);
+                // any candidate init.lua that reappeared also counts
+                for (size_t i = 0; i < e.scriptCandidates.size(); ++i) {
+                    std::string p = e.scriptCandidates[i] + "/init.lua";
+                    FileStamp fs = StampFile(p);
+                    if (fs.exists && fs != executed[i]) {
+                        changed = true;
+                        changedPath = p;
+                    }
+                }
             }
         }
 
@@ -224,8 +327,13 @@ void Engine::WatchLoop() {
                 if (!ranAny) {
                     std::lock_guard<std::recursive_mutex> g(e.luaMutex);
                     e.RunInitScript();
+                    // rebuild the full-directory watch from scratch
+                    watched.clear();
+                    watchedSeeded = false;
                 } else {
                     e.ReloadLuaWorld();
+                    watched.clear();
+                    watchedSeeded = false;
                 }
                 for (size_t i = 0; i < e.scriptCandidates.size(); ++i)
                     executed[i] = StampFile(e.scriptCandidates[i] + "/init.lua");

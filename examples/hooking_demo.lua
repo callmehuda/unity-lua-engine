@@ -88,3 +88,19 @@ end
 
 -- Hot reload note: saving any script file soft-disables every hook and
 -- re-runs init.lua (which re-installs these hooks).
+
+-- --- 4) Dirty-only write-back (v1.3) --------------------------------------
+-- Only arguments the callback ASSIGNS are marshalled back into the call;
+-- reads never trigger a write-back. Unmodified args keep their exact
+-- original bits (important for structs: no accidental clobbering).
+local Player = class("Game", "PlayerController")
+local okSpeed, setSpeed = pcall(function()
+    return Player:method("SetSpeed", 1)
+end)
+if okSpeed and setSpeed then
+    hook(setSpeed, function(ctx)
+        local v = ctx.args[1]        -- read: no write-back implied
+        log.d("SetSpeed(%s) called", tostring(v))
+        ctx.args[1] = (v or 1) * 2   -- write: ONLY this arg is written back
+    end)
+end
