@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(UnityLua
-    VERSION 1.1.0
+    VERSION 1.1.1
     DESCRIPTION "Universal Lua scripting engine for Unity IL2CPP Android games"
     LANGUAGES C CXX ASM)
 

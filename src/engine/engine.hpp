@@ -37,7 +37,11 @@ struct LuaField  { BNM::FieldBase f{}; ParamSig sig{}; bool sigOk{false}; };
 //   * destruction frees exactly one handle
 struct LuaObject {
     il2cpp::Il2CppObject* obj{};
-    uint32_t handle{};       // strong GC handle; 0 when not owning
+    // Strong GC handle; 0 when not owning. Pointer-sized so the 64-bit
+    // Il2CppGCHandle values returned by Unity 6 (6000.x) runtimes on
+    // arm64-v8a are not truncated; identical to the old 32-bit handles on
+    // older Unity versions and armeabi-v7a.
+    uintptr_t handle{};
 
     LuaObject() = default;
     explicit LuaObject(il2cpp::Il2CppObject* o);

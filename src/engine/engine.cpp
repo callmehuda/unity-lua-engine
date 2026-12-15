@@ -44,7 +44,9 @@ Engine& Engine::Get() {
 // LuaObject: GC-handle RAII (see engine.hpp for the v1.1 crash-fix notes)
 // ---------------------------------------------------------------------------
 
-static uint32_t NewHandleOn(il2cpp::Il2CppObject* o) {
+// Pointer-sized GC handles (Unity 6 / 6000.x Il2CppGCHandle is uintptr_t;
+// see support/il2cpp_api.hpp).
+static uintptr_t NewHandleOn(il2cpp::Il2CppObject* o) {
     if (!o || !il2cpp::api.gchandle_new) return 0;
     return il2cpp::api.gchandle_new(o, 0);
 }
@@ -64,7 +66,7 @@ LuaObject::LuaObject(const LuaObject& other)
 LuaObject& LuaObject::operator=(const LuaObject& other) {
     if (this != &other) {
         il2cpp::Il2CppObject* t = TargetOf(other);
-        uint32_t h = NewHandleOn(t);
+        uintptr_t h = NewHandleOn(t);
         if (handle && il2cpp::api.gchandle_free) il2cpp::api.gchandle_free(handle);
         obj = t;
         handle = h;

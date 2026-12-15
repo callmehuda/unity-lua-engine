@@ -5,6 +5,7 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include "types.hpp"
 
@@ -36,10 +37,17 @@ struct Api {
     Il2CppThread* (*thread_current)();
     Il2CppThread* (*thread_attach)(Il2CppDomain*);
     // objects & GC handles
+    // GC handle width: Unity 6 (6000.x) made Il2CppGCHandle pointer-sized
+    // (typedef uintptr_t) - il2cpp_gchandle_new returns a full 64-bit value on
+    // arm64-v8a. Declaring these uint32_t truncated the upper half, so every
+    // gchandle_get_target / gchandle_free call after the first LuaObject copy
+    // crashed inside libil2cpp. uintptr_t keeps the full value on 64-bit and
+    // stays bit-compatible with the 32-bit handles of older Unity versions
+    // and armeabi-v7a.
     Il2CppObject* (*object_new)(Il2CppClass*);
-    uint32_t      (*gchandle_new)(Il2CppObject*, int32_t pinned);
-    Il2CppObject* (*gchandle_get_target)(uint32_t);
-    void          (*gchandle_free)(uint32_t);
+    uintptr_t     (*gchandle_new)(Il2CppObject*, int32_t pinned);
+    Il2CppObject* (*gchandle_get_target)(uintptr_t);
+    void          (*gchandle_free)(uintptr_t);
     // strings
     Il2CppString* (*string_new)(const char*);
     // types / classes

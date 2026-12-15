@@ -209,6 +209,18 @@ backtrace ending in `UleBridge → RunHookCallback → MakeObject →
    scalars, `class_value_size` bytes for structs) into the packed libffi
    slots, so adjacent arguments can no longer be corrupted.
 
+### Unity 6 (6000.x): GC handles are pointer-sized
+
+Unity 6 widened `Il2CppGCHandle` from `uint32_t` to `uintptr_t`, so
+`il2cpp_gchandle_new` returns a full 64-bit value on arm64-v8a. v1.1.0
+declared the dlsym'd `gchandle_new` / `gchandle_get_target` /
+`gchandle_free` entry points — and `LuaObject::handle` — as `uint32_t`, which
+silently truncated the upper half of every handle: target lookups returned
+garbage and handle frees crashed inside `libil2cpp.so`. Since v1.1.1 all GC
+handle storage is `uintptr_t`: the full value is kept on 64-bit, and the
+representation stays bit-identical to the old 32-bit handles on older Unity
+versions and on armeabi-v7a (where `uintptr_t` *is* 32-bit).
+
 ### Calling methods from Lua
 
 Reflection calls go through `il2cpp_runtime_invoke` with automatically
@@ -504,6 +516,7 @@ target, rebuild with the matching flag:
 | `BNM could not hook il2cpp via dlsym` | Stripped/obfuscated il2cpp exports; try the JNI loader path (`BNM::Loading::TryLoadByJNI`) from a loader with a `JavaVM`. |
 | `no init.lua found yet` | Create `/sdcard/Android/data/<pkg>/files/scripts/init.lua`; on scoped-storage-restricted ROMs use the internal fallback or `UNITY_LUA_SCRIPTS_DIR`. |
 | Reflection finds nothing / garbage values | Unity version mismatch — check the `Unity version` log line and rebuild with the right `ULE_UNITY_VER`. |
+| Crash inside `libil2cpp.so` when hooking / copying objects on Unity 6 | Fixed in v1.1.1 (pointer-sized `Il2CppGCHandle`); update to a current build. |
 | `hook()` error about a value type | Explicit-layout struct with overlapping/unaligned members or > 1 KB — call instead of hook (still works via runtime invoke). |
 | `ffi_closure_alloc failed` in logcat | The device blocks executable closure memory (Android 10 + hardened W^X without memfd/ashmem). Extremely rare on Android 11+; all non-hook features still work. |
 | Callback errors flood logcat | The engine throttles to the first 3 then every 100th; fix the script and save to hot-reload. |
