@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 
 project(UnityLua
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Universal Lua scripting engine for Unity IL2CPP Android games"
     LANGUAGES C CXX ASM)
 
@@ -34,7 +34,7 @@ if(ANDROID)
 endif()
 
 # ---------------------------------------------------------------------------
-# Dependencies (BNM-Android, Dobby, Lua 5.4, sol2) - fetched & pinned
+# Dependencies (BNM-Android, GlossHook, libffi, Lua 5.4, sol2) - fetched & pinned
 # ---------------------------------------------------------------------------
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/deps.cmake)
 
@@ -48,16 +48,8 @@ add_library(unitylua SHARED
     src/support/il2cpp_api.cpp
     src/support/signature.hpp
     src/support/signature.cpp
-    src/support/bridges.hpp
-    src/support/bridges_grid.hpp
-    src/support/bridges_core.cpp
-    src/support/bridges_void.cpp
-    src/support/bridges_int.cpp
-    src/support/bridges_float.cpp
-    src/support/bridges_double.cpp
-    src/support/bridges_v2.cpp
-    src/support/bridges_v3.cpp
-    src/support/bridges_v4.cpp
+    src/support/ffi_bridge.hpp
+    src/support/ffi_bridge.cpp
     # engine core
     src/engine/engine.hpp
     src/engine/engine.cpp
@@ -88,7 +80,8 @@ target_include_directories(unitylua PRIVATE
 
 target_link_libraries(unitylua PRIVATE
     BNM
-    dobby_static
+    gloshook_headers
+    ffi_static
     lua_static
     sol2
     log
@@ -98,39 +91,16 @@ target_link_libraries(unitylua PRIVATE
 target_link_options(unitylua PRIVATE -Wl,-z,max-page-size=16384)
 
 # ---------------------------------------------------------------------------
-# Per-ABI / per-TU tuning
+# ABI notes (v1.1, libffi bridge):
+#   * No more hand-assembled stubs or ARM-mode forcing on armeabi-v7a - the
+#     hook entry point is a libffi closure and GlossHook handles the
+#     Thumb/ARM interworking itself.
+#   * armeabi-v7a keeps the NDK default (softfp) float ABI, matching
+#     libil2cpp's armv7 codegen and GlossHook's own example build config.
 # ---------------------------------------------------------------------------
-if(ANDROID)
-    if(ANDROID_ABI STREQUAL "armeabi-v7a")
-        # The whole library is built in ARM mode on 32-bit:
-        #  * hook stubs are hand-assembled ARM-mode thunks
-        #  * avoids Thumb interworking surprises at bridge boundaries
-        set_target_properties(unitylua PROPERTIES ANDROID_ARM_MODE arm)
-        target_compile_options(unitylua PRIVATE -marm)
-    endif()
-
-    if(ANDROID_ABI STREQUAL "arm64-v8a")
-        # Keep frame pointers off in the bridge TU path; stubs rely on x16 being
-        # untouched by bridge prologues (verified by scripts/check_bridges.py).
-        target_compile_options(unitylua PRIVATE -fno-stack-protector)
-    endif()
+if(ANDROID AND ANDROID_ABI STREQUAL "armeabi-v7a")
+    target_compile_options(unitylua PRIVATE -mfloat-abi=softfp)
 endif()
-
-# Bridge template TUs: size-optimized + machine outliner (thousands of
-# near-identical instantiations), no exceptions/RTTI/unwind tables.
-set(BRIDGE_TUS
-    src/support/bridges_core.cpp
-    src/support/bridges_void.cpp
-    src/support/bridges_int.cpp
-    src/support/bridges_float.cpp
-    src/support/bridges_double.cpp
-    src/support/bridges_v2.cpp
-    src/support/bridges_v3.cpp
-    src/support/bridges_v4.cpp)
-foreach(TU IN LISTS BRIDGE_TUS)
-    set_source_files_properties(${TU} PROPERTIES
-        COMPILE_OPTIONS "-Oz;-fno-exceptions;-fno-rtti;-fno-asynchronous-unwind-tables;-ffunction-sections;-fdata-sections;-mllvm;-enable-machine-outliner")
-endforeach()
 
 # ---------------------------------------------------------------------------
 # Install

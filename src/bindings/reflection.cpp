@@ -36,10 +36,10 @@ std::string ClassFullNameOf(const BNM::Class& c) {
 
 sol::object MakeObject(sol::state_view lua, Il2CppObject* obj) {
     if (!obj) return sol::lua_nil;
-    LuaObject lo;
-    lo.obj = obj;
-    lo.handle = il2cpp::api.gchandle_new(obj, 0);
-    return sol::make_object(lua, lo);
+    // v1.1: constructs the LuaObject in place (explicit ctor takes a fresh
+    // GC handle); even when sol2 copies the value internally, the copy
+    // constructor allocates its own handle - no shared/dangling handles.
+    return sol::make_object(lua, LuaObject(obj));
 }
 
 static Il2CppObject* ObjectTarget(LuaObject* lo) {
@@ -79,6 +79,9 @@ void PushValue(lua_State* L, const Variant& v, Pres pres,
             }
             break;
         case Pres::Object:
+        case Pres::Struct:
+            // Struct: v.i carries a boxed Il2CppObject* (created by the
+            // hook layer or ToVariant) - wrap it like a normal object.
             if (!v.i) lua_pushnil(L);
             else MakeObject(sol::state_view(L), (Il2CppObject*) v.i).push();
             break;
@@ -153,6 +156,21 @@ bool ToVariant(sol::state_view lua, sol::object obj, const ParamSig& sig,
             err = "expected an object (or nil) for '" + sig.typeName + "' parameter";
             return false;
         }
+        case Pres::Struct: {
+            // boxed value type: keep the object pointer in v.i with the
+            // Struct kind marker; the hook layer validates the class and
+            // unboxes for the write-back / return slot.
+            if (obj.is<LuaObject>()) {
+                Il2CppObject* t = ObjectTarget(&obj.as<LuaObject>());
+                if (t) {
+                    out = Variant((int64_t) t);
+                    out.k = Kind::Struct;
+                    return true;
+                }
+            }
+            err = "expected a (boxed) struct object for '" + sig.typeName + "' parameter";
+            return false;
+        }
         case Pres::MathV2: {
             float f[4];
             if (ReadXYZW(obj, f, 2)) { out = Variant(V2{f[0], f[1]}); return true; }
@@ -193,22 +211,36 @@ bool ToVariant(sol::state_view lua, sol::object obj, const ParamSig& sig,
 // Field memory access
 // ---------------------------------------------------------------------------
 
-static int IntegralWidth(const il2cpp::Il2CppType* t, int fallback = 8) {
-    if (!t) return fallback;
-    switch (t->type) {
-        case 0x02: case 0x04: case 0x05: return 1;        // bool, i1, u1
-        case 0x03: case 0x06: case 0x07: return 2;        // char, i2, u2
-        case 0x08: case 0x09: return 4;                    // i4, u4
-        case 0x0a: case 0x0b: return 8;                    // i8, u8
-        default: return fallback;                          // ptr/enum/obj/str
+// helpers: correctly sign-/zero-extended integer reads and sized writes
+static size_t StaticFieldBufSize(const ParamSig& sig) {
+    if (sig.k == Kind::Struct) return sig.structSize ? sig.structSize : 24;
+    return 24;
+}
+
+int64_t ReadIntegralBySig(const ParamSig& sig, void* addr) {
+    uint8_t w = sig.width ? sig.width : 8;
+    if (w > 8) w = 8;
+    uint64_t raw = 0;
+    memcpy(&raw, addr, w);
+    if (sig.isUnsigned) return (int64_t) raw;
+    switch (w) {
+        case 1: return (int64_t) (int8_t) raw;
+        case 2: return (int64_t) (int16_t) raw;
+        case 4: return (int64_t) (int32_t) raw;
+        default: return (int64_t) raw;
     }
+}
+
+void WriteIntegralBySig(const ParamSig& sig, void* addr, int64_t v) {
+    uint8_t w = sig.width ? sig.width : 8;
+    if (w > 8) w = 8;
+    memcpy(addr, &v, w);
 }
 
 sol::object ReadFieldBySig(sol::state_view lua, const ParamSig& sig, void* fieldAddr) {
     switch (sig.k) {
         case Kind::I: {
-            int64_t raw = 0;
-            memcpy(&raw, fieldAddr, IntegralWidth(sig.typeInfo));
+            int64_t raw = ReadIntegralBySig(sig, fieldAddr);
             if (sig.pres == Pres::String)
                 return sol::make_object(lua, il2cpp::ToUtf8((Il2CppString*) raw));
             if (sig.typeInfo && sig.typeInfo->type == 0x02)
@@ -220,6 +252,12 @@ sol::object ReadFieldBySig(sol::state_view lua, const ParamSig& sig, void* field
         case Kind::V2: { V2 v; memcpy(&v, fieldAddr, sizeof(V2)); return MakeV2(lua, v); }
         case Kind::V3: { V3 v; memcpy(&v, fieldAddr, sizeof(V3)); return MakeV3(lua, v); }
         case Kind::V4: { V4 v; memcpy(&v, fieldAddr, sizeof(V4)); return MakeV4(lua, v, sig.typeName); }
+        case Kind::Struct: {
+            // box a copy so scripts can read/write nested fields
+            if (!sig.structKlass || !fieldAddr) return sol::lua_nil;
+            Il2CppObject* boxed = il2cpp::api.value_box(sig.structKlass, fieldAddr);
+            return boxed ? MakeObject(lua, boxed) : sol::lua_nil;
+        }
         default: return sol::lua_nil;
     }
 }
@@ -244,8 +282,7 @@ void WriteFieldBySig(const ParamSig& sig, void* fieldAddr, sol::object value,
                 return;
             }
             if (value.get_type() == sol::type::number) {
-                int64_t raw = value.as<int64_t>();
-                memcpy(fieldAddr, &raw, IntegralWidth(sig.typeInfo));
+                WriteIntegralBySig(sig, fieldAddr, value.as<int64_t>());
                 return;
             }
             if (value.is<LuaObject>()) {
@@ -281,6 +318,25 @@ void WriteFieldBySig(const ParamSig& sig, void* fieldAddr, sol::object value,
             if (ReadXYZW(value, f, n)) {
                 memcpy(fieldAddr, f, n * sizeof(float));
             } else err = "expected a " + sig.typeName + " value";
+            return;
+        }
+        case Kind::Struct: {
+            if (value.is<LuaObject>()) {
+                Il2CppObject* t = ObjectTarget(&value.as<LuaObject>());
+                if (!t) { err = "null object"; return; }
+                if (t->klass != sig.structKlass) {
+                    err = "expected a boxed " + sig.typeName +
+                          " (got a different value type)";
+                    return;
+                }
+                void* data = il2cpp::api.object_unbox(t);
+                if (!data) { err = "object is not a boxed value"; return; }
+                memcpy(fieldAddr, data, sig.structSize);
+            } else if (value.get_type() == sol::type::nil) {
+                memset(fieldAddr, 0, sig.structSize);
+            } else {
+                err = "expected a (boxed) " + sig.typeName + " value";
+            }
             return;
         }
         default: err = "unsupported field kind";
@@ -319,6 +375,17 @@ static sol::object InvokeMethod(sol::state_view lua, const BNM::MethodBase& m,
             case Kind::V2: pa[i] = (void*) &tmp[i].v2; break;
             case Kind::V3: pa[i] = (void*) &tmp[i].v3; break;
             case Kind::V4: pa[i] = (void*) &tmp[i].v4; break;
+            case Kind::Struct: {
+                // ToVariant stored the boxed object pointer in v.i;
+                // runtime_invoke wants a pointer to the raw value data.
+                Il2CppObject* boxed = (Il2CppObject*) v.i;
+                if (!boxed || boxed->klass != ps.structKlass)
+                    throw std::runtime_error(
+                        "argument " + std::to_string(i + 1) +
+                        ": expected a boxed " + ps.typeName);
+                pa[i] = il2cpp::api.object_unbox(boxed);
+                break;
+            }
             default:       pa[i] = (void*) &tmp[i].i; break;  // I: numbers/enums/ptrs/strings/objects/refs
         }
     }
@@ -346,13 +413,18 @@ static sol::object InvokeMethod(sol::state_view lua, const BNM::MethodBase& m,
                 double d; memcpy(&d, data, 8);
                 return sol::make_object(lua, d);
             }
-            int64_t raw = 0;
-            memcpy(&raw, data, IntegralWidth(sig.retTypeInfo));
-            return sol::make_object(lua, raw);
+            // sign-/zero-extend by the declared width
+            ParamSig rs;
+            rs.k = Kind::I; rs.typeInfo = sig.retTypeInfo;
+            rs.width = sig.retWidth;
+            rs.isUnsigned = IsUnsignedType(sig.retTypeInfo);
+            return sol::make_object(lua, ReadIntegralBySig(rs, data));
         }
         case Pres::String:
             return sol::make_object(lua, il2cpp::ToUtf8((Il2CppString*) ret));
         case Pres::Object:
+        case Pres::Struct:
+            // runtime_invoke boxes value-type returns: wrap as-is
             return MakeObject(lua, ret);
         case Pres::MathV2: {
             void* d = il2cpp::api.object_unbox(ret); V2 v; memcpy(&v, d, sizeof(v));
@@ -629,9 +701,9 @@ void OpenReflection(sol::state& lua) {
         if (!lf.sigOk) throw std::runtime_error("unsupported field type");
         bool isStatic = lf.f._data->type && (lf.f._data->type->attrs & 0x0010);
         if (isStatic) {
-            uint8_t buf[24] = {0};
-            il2cpp::api.field_static_get_value(lf.f._data, buf);
-            return ReadFieldBySig(lua2, lf.sig, buf);
+            std::vector<uint8_t> buf(StaticFieldBufSize(lf.sig), 0);
+            il2cpp::api.field_static_get_value(lf.f._data, buf.data());
+            return ReadFieldBySig(lua2, lf.sig, buf.data());
         }
         if (!obj.is<LuaObject>())
             throw std::runtime_error("instance field - pass the object: field:get(obj)");
@@ -644,12 +716,12 @@ void OpenReflection(sol::state& lua) {
         if (!lf.sigOk) throw std::runtime_error("unsupported field type");
         bool isStatic = lf.f._data->type && (lf.f._data->type->attrs & 0x0010);
         if (isStatic) {
-            uint8_t buf[24] = {0};
-            il2cpp::api.field_static_get_value(lf.f._data, buf);
+            std::vector<uint8_t> buf(StaticFieldBufSize(lf.sig), 0);
+            il2cpp::api.field_static_get_value(lf.f._data, buf.data());
             std::string err;
-            WriteFieldBySig(lf.sig, buf, value, err);
+            WriteFieldBySig(lf.sig, buf.data(), value, err);
             if (!err.empty()) throw std::runtime_error(err);
-            il2cpp::api.field_static_set_value(lf.f._data, buf);
+            il2cpp::api.field_static_set_value(lf.f._data, buf.data());
             return;
         }
         if (!obj.is<LuaObject>())

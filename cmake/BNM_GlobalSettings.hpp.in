@@ -2,8 +2,17 @@
 // UnityLua -> BNM-Android user settings (generated at CMake configure time).
 //
 // This file replaces BNM's include/BNM/UserSettings/GlobalSettings.hpp.
-// It wires BNM to the Dobby hooking backend and selects the il2cpp header
-// target (ULE_UNITY_VER). See BNM's original file for all available knobs.
+// It wires BNM to the GlossHook hooking backend (v1.1 migration; previously
+// Dobby) and selects the il2cpp header target (ULE_UNITY_VER).
+// See BNM's original file for all available knobs.
+//
+// GlossHook contract used here:
+//   GHook GlossHook(target, new_func, &old_func)  -> installs an inline hook,
+//     returns a hook handle (NULL on failure). `old_func` receives a
+//     trampoline that calls the original implementation.
+//   GlossHookDelete(handle) / GlossHookDisable(handle) / GlossHookEnable(handle)
+// BNM calls BasicHook(...) and passes the RETURN VALUE to Unhook(...), so
+// BasicHook returns the GHook handle - a perfect fit.
 // ---------------------------------------------------------------------------
 #if __cplusplus < 202002L
 static_assert(false, "ByNameModding requires C++20 and above!");
@@ -26,28 +35,28 @@ static_assert(false, "ByNameModding requires C++20 and above!");
 #define BNM_OBFUSCATE(str) str
 #define BNM_OBFUSCATE_TMP(str) str
 
-// --- Hooking backend: Dobby --------------------------------------------------
-#include <dobby.h>
+// --- Hooking backend: GlossHook ----------------------------------------------
+#include <Gloss.h>
 
 template<typename PTR_T, typename NEW_T, typename T_OLD>
 inline void *BasicHook(PTR_T ptr, NEW_T newMethod, T_OLD &oldBytes) {
     if ((void *) ptr != nullptr)
-        DobbyHook((dobby_dummy_func_t) ptr, (dobby_dummy_func_t) newMethod,
-                  (dobby_dummy_func_t *) &oldBytes);
-    return (void *) ptr;
+        return (void *) GlossHook((void *) ptr, (void *) newMethod,
+                                  (void **) &oldBytes);
+    return nullptr;
 }
 
 template<typename PTR_T, typename NEW_T, typename T_OLD>
 inline void *BasicHook(PTR_T ptr, NEW_T newMethod, T_OLD &&oldBytes) {
     if ((void *) ptr != nullptr)
-        DobbyHook((dobby_dummy_func_t) ptr, (dobby_dummy_func_t) newMethod,
-                  (dobby_dummy_func_t *) &oldBytes);
-    return (void *) ptr;
+        return (void *) GlossHook((void *) ptr, (void *) newMethod,
+                                  (void **) &oldBytes);
+    return nullptr;
 }
 
 template<typename PTR_T>
 inline void Unhook(PTR_T ptr) {
-    if ((void *) ptr != nullptr) DobbyDestroy((void *) ptr);
+    if ((void *) ptr != nullptr) GlossHookDelete((GHook) ptr);
 }
 
 // --- dlfcn / memory ----------------------------------------------------------

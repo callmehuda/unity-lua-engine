@@ -23,16 +23,19 @@ static_assert(sizeof(QuaternionQ) == sizeof(V4), "Quaternion must mirror V4");
 static_assert(sizeof(ColorC) == sizeof(V4), "Color must mirror V4");
 
 // Bridge-level value kinds. `I` covers every integer/pointer/reference-sized
-// slot, `F`/`D` the float/double register slots, `V2/V3/V4` homogeneous
-// float aggregates that travel in FP registers.
+// slot (with the true scalar width in ParamSig::width), `F`/`D` the float/
+// double slots, `V2/V3/V4` homogeneous float aggregates that travel in FP
+// registers on arm64, `Struct` arbitrary value types described dynamically
+// through libffi (boxed for Lua).
 enum class Kind : uint8_t {
     Void = 0,
-    I,    // int64-sized integer/pointer slot
+    I,    // integer slot (1/2/4/8 bytes) or pointer
     F,    // 32-bit float
     D,    // 64-bit double
     V2,   // Vector2  (8 bytes, HFA)
     V3,   // Vector3  (12 bytes, HFA)
     V4,   // Vector4 / Quaternion / Color / Rect (16 bytes, HFA)
+    Struct, // arbitrary value type (ffi_type built from il2cpp layout)
 };
 
 constexpr const char* KindName(Kind k) {
@@ -44,6 +47,7 @@ constexpr const char* KindName(Kind k) {
         case Kind::V2:   return "Vector2";
         case Kind::V3:   return "Vector3";
         case Kind::V4:   return "Vector4/Quat/Color";
+        case Kind::Struct: return "struct";
     }
     return "?";
 }

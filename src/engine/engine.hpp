@@ -13,7 +13,7 @@
 #include <sol/sol.hpp>
 
 #include "support/types.hpp"
-#include "support/bridges.hpp"
+#include "support/ffi_bridge.hpp"
 #include "support/il2cpp_api.hpp"
 #include "support/signature.hpp"
 #include "support/bnm_all.hpp"
@@ -26,9 +26,25 @@ struct LuaMethod { BNM::MethodBase m{}; SigInfo sig{}; bool sigOk{false}; };
 struct LuaField  { BNM::FieldBase f{}; ParamSig sig{}; bool sigOk{false}; };
 
 // GC-handle wrapper around an Il2CppObject reference.
+//
+// SIGSEGV FIX (v1.1): this type used to have a destructor that freed the
+// GC handle but implicit copy semantics - every copy shared the same handle,
+// so the first destructor freed it and the second one (Lua GC) double-freed
+// it inside libil2cpp (crash chain: UleBridge -> RunHookCallback ->
+// MakeObject -> ~LuaObject -> libil2cpp.so). The rule set now:
+//   * each copy owns its OWN freshly created handle on the same target
+//   * moves transfer ownership (source is reset)
+//   * destruction frees exactly one handle
 struct LuaObject {
     il2cpp::Il2CppObject* obj{};
     uint32_t handle{};       // strong GC handle; 0 when not owning
+
+    LuaObject() = default;
+    explicit LuaObject(il2cpp::Il2CppObject* o);
+    LuaObject(const LuaObject& other);
+    LuaObject& operator=(const LuaObject& other);
+    LuaObject(LuaObject&& other) noexcept;
+    LuaObject& operator=(LuaObject&& other) noexcept;
     ~LuaObject();
 };
 
@@ -78,8 +94,6 @@ public:
     HookData* HookById(uint64_t id);
     const std::unordered_map<uint64_t, HookData*>& HooksById() { return hooksById; }
 
-    // implemented in bindings/hooking.cpp (uses the accessors above)
-
     // --- deferred work -------------------------------------------------------
     std::atomic<bool> pendingReload{false};
 
@@ -101,8 +115,7 @@ private:
     uint64_t nextHookId{1};
 };
 
-// implemented in bindings/hooking.cpp; never throws
-HookOutcome RunHookCallback(HookData* hd, Variant* args, size_t argc);
+// implemented in bindings/hooking.cpp; declared in support/ffi_bridge.hpp
 
 // --- package / environment --------------------------------------------------
 std::string ResolvePackageName();

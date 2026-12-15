@@ -12,8 +12,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-ABIS=("${@:-arm64-v8a armeabi-v7a}")
-[[ $# -gt 0 ]] && ABIS=("$@")
+if [[ $# -gt 0 ]]; then
+    ABIS=("$@")
+else
+    ABIS=(arm64-v8a armeabi-v7a)
+fi
 
 # locate the NDK
 if [[ -z "${NDK:-}" ]]; then

@@ -19,6 +19,7 @@ enum class Pres : uint8_t {
     MathV2,      // Vector2 userdata
     MathV3,      // Vector3 userdata
     MathV4,      // Vector4 / Quaternion / Color userdata
+    Struct,      // value type boxed into an Object wrapper (fields get/set)
     Ref,         // by-ref (out/ref) argument: wrapper with get()/set()
 };
 
@@ -32,18 +33,31 @@ struct ParamSig {
     // il2cpp type of this parameter (for byref: the element type)
     const il2cpp::Il2CppType* typeInfo{};
 
+    // Kind::I scalar width (1/2/4/8). Pointer-ish presentations use the
+    // platform pointer size. ABI-critical: on armeabi-v7a a 4-byte int and
+    // an 8-byte long occupy different register patterns.
+    uint8_t width{8};
+    bool isUnsigned{false};  // zero-extend instead of sign-extend on read
+
+    // Kind::Struct: the value-type class (ffi_type synthesized & cached)
+    il2cpp::Il2CppClass* structKlass{};
+    uint32_t structSize{};
+
     // for byref params: element classification
     Kind elemK{Kind::I};
     Pres elemPres{Pres::Number};
     std::string elemTypeName;
 };
 
-// Full runtime signature of an il2cpp method, resolved for the bridge grid.
+// Full runtime signature of an il2cpp method, resolved for the ffi bridge.
 struct SigInfo {
     Kind ret{Kind::Void};
     Pres retPres{Pres::Number};
     std::string retTypeName;
     const il2cpp::Il2CppType* retTypeInfo{};
+    uint8_t retWidth{8};             // Kind::I scalar width / F:4 / D:8 / V*:sizeof
+    il2cpp::Il2CppClass* retStructKlass{};
+    uint32_t retStructSize{};
     bool hasThis{false};           // instance method (this in arg slot 0)
     bool hiddenMethodInfo{false};  // inflated/generic: trailing MethodInfo*
     std::vector<ParamSig> params;  // declared parameters only
@@ -78,6 +92,9 @@ bool ClassifyField(const il2cpp::FieldInfo* field, ParamSig& out);
 
 // il2cpp type enum name ("int", "float", "System.String", class name...).
 std::string TypeNameOf(const il2cpp::Il2CppType* type);
+
+// true when the (integer-ish) type must be presented to Lua as unsigned.
+bool IsUnsignedType(const il2cpp::Il2CppType* t);
 
 // e.g. "Single MoveTowards(Vector3 current, Vector3 target, Single maxDelta)"
 std::string PrettySignature(const il2cpp::MethodInfo* info);

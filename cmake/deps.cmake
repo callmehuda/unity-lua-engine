@@ -1,9 +1,12 @@
 # ---------------------------------------------------------------------------
 # UnityLua dependencies - all pinned for reproducible builds
-#   BNM-Android : runtime IL2CPP reflection (MIT)          @ v2.5.2
-#   Dobby       : inline hooking engine (Apache-2.0)       @ e9fe7fb (pre-refactor)
+#   BNM-Android : runtime IL2CPP reflection (MIT)          @ 5029287 (v2.5.2)
+#   GlossHook   : inline hooking engine (MIT)              @ master (prebuilt)
 #   Lua         : 5.4.9 scripting runtime (MIT)            @ v5.4.9
 #   sol2        : C++17/20 Lua bindings (MIT)              @ v3.5.0
+#   libffi      : 3.4.7 dynamic FFI closures (MIT)         @ 3.4.7 (tarball)
+#                 built through cmake/libffi.cmake with the Android closure
+#                 patches vendored in cmake/libffi-android/
 # ---------------------------------------------------------------------------
 include(FetchContent)
 
@@ -45,42 +48,41 @@ if(NOT sol2_POPULATED)
     target_link_libraries(sol2 INTERFACE lua_static)
 endif()
 
-# ------------------------- Dobby (inline hooks) ----------------------------
-set(DOBBY_DEBUG              OFF CACHE BOOL "" FORCE)
-set(DOBBY_BUILD_EXAMPLE      OFF CACHE BOOL "" FORCE)
-set(DOBBY_BUILD_TEST         OFF CACHE BOOL "" FORCE)
-set(NearBranch               ON  CACHE BOOL "" FORCE)
-set(Plugin.SymbolResolver    ON  CACHE BOOL "" FORCE)
-set(Plugin.ImportTableReplace OFF CACHE BOOL "" FORCE)
-set(Plugin.Android.BionicLinkerUtil OFF CACHE BOOL "" FORCE)
-set(Private.Obfuscation      OFF CACHE BOOL "" FORCE)
-
-FetchContent_Declare(dobby
-    GIT_REPOSITORY https://github.com/jmpews/Dobby.git
-    GIT_TAG        e9fe7fbecae47a2287e761080f8b1133cc22e8fa
+# ------------------------- GlossHook (inline hooks) ------------------------
+# Ships prebuilt static libs (ARM + ARM64) and a C header; no build needed.
+# Pinned by commit for reproducibility.
+set(GLOSSHOOK_TAG "0647fc80f919ac6a4fcc3c91a99254789ceab29d" CACHE STRING "GlossHook pin")
+FetchContent_Declare(gloshook
+    GIT_REPOSITORY https://github.com/XMDS/GlossHook.git
+    GIT_TAG        ${GLOSSHOOK_TAG}
+    GIT_SHALLOW    TRUE
 )
-FetchContent_GetProperties(dobby)
-if(NOT dobby_POPULATED)
-    # Pinned to the last pre-refactor commit (2023-04): upstream master is
-    # mid-refactor with inconsistent file names / APIs and does not build for
-    # armeabi-v7a. This commit compiles cleanly for both ABIs with NDK r27.
-    # API note: DobbyHook takes dobby_dummy_func_t (void(*)()) function
-    # pointers, hence the casts in the BNM settings and in bridges_core.
-    FetchContent_Populate(dobby)
-    # Logger::Shared() is defined (not inline) in a shared header - newer
-    # linkers reject the duplicate symbols at final link. Make it inline.
-    set(DOBBY_LOGH ${dobby_SOURCE_DIR}/external/logging/logging/logging.h)
-    file(READ ${DOBBY_LOGH} DOBBY_LOGH_TEXT)
-    string(REPLACE "Logger *Logger::Shared() {" "inline Logger *Logger::Shared() {"
-                   DOBBY_LOGH_TEXT "${DOBBY_LOGH_TEXT}")
-    file(WRITE ${DOBBY_LOGH} "${DOBBY_LOGH_TEXT}")
-    add_subdirectory(${dobby_SOURCE_DIR} ${dobby_BINARY_DIR} EXCLUDE_FROM_ALL)
+FetchContent_GetProperties(gloshook)
+if(NOT gloshook_POPULATED)
+    FetchContent_Populate(gloshook)
+    if(ANDROID_ABI STREQUAL "arm64-v8a")
+        set(GLOSSHOOK_LIBDIR ${gloshook_SOURCE_DIR}/GlossHook/lib/ARM64)
+    elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+        set(GLOSSHOOK_LIBDIR ${gloshook_SOURCE_DIR}/GlossHook/lib/ARM)
+    else()
+        message(FATAL_ERROR "GlossHook supports arm64-v8a / armeabi-v7a only (got ${ANDROID_ABI})")
+    endif()
+    add_library(gloshook_static STATIC IMPORTED GLOBAL)
+    set_target_properties(gloshook_static PROPERTIES
+        IMPORTED_LOCATION ${GLOSSHOOK_LIBDIR}/libGlossHook.a)
+    # interface include for consumers (BNM GlobalSettings + ffi_bridge)
+    add_library(gloshook_headers INTERFACE)
+    target_include_directories(gloshook_headers INTERFACE ${gloshook_SOURCE_DIR}/GlossHook/include)
+    target_link_libraries(gloshook_headers INTERFACE gloshook_static log)
 endif()
+
+# ------------------------- libffi (dynamic FFI closures) -------------------
+include(${CMAKE_CURRENT_LIST_DIR}/libffi.cmake)
 
 # ------------------------- BNM-Android (reflection) ------------------------
 # BNM ships a UserSettings/GlobalSettings.hpp that MUST be customised with the
 # hooking backend + Unity target version before it compiles. We overwrite it at
-# configure time from our template.
+# configure time from our template (GlossHook backend).
 FetchContent_Declare(bnm
     GIT_REPOSITORY https://github.com/ByNameModding/BNM-Android.git
     GIT_TAG        502928771983d29e37f28c78f28823dfb775a3aa
@@ -115,8 +117,8 @@ if(NOT bnm_POPULATED)
         ${bnm_SOURCE_DIR}/include/BNM/UserSettings/GlobalSettings.hpp
         @ONLY)
     add_subdirectory(${bnm_SOURCE_DIR} ${bnm_BINARY_DIR})
-    # BNM's patched settings hook into Dobby, so it needs its headers
-    target_include_directories(BNM SYSTEM PUBLIC ${dobby_SOURCE_DIR}/include)
+    # BNM's patched settings hook into GlossHook, so it needs its headers
+    target_link_libraries(BNM PUBLIC gloshook_headers)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(BNM PRIVATE -Wno-unused-variable -Wno-unused-parameter)
     endif()

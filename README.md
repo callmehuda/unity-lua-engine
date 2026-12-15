@@ -16,21 +16,21 @@ reinstall, no game patching beyond loading the library.
    │      └─▶ libunitylua.so  __attribute__((constructor))            │
    │              └─▶ bootstrap thread (main thread never blocks)    │
    │                     ├─ 1. wait for libil2cpp.so to be mapped    │
-   │                     ├─ 2. BNM hooks il2cpp_init via Dobby        │
+   │                     ├─ 2. BNM hooks il2cpp_init via GlossHook    │
    │                     ├─ 3. BNM "loaded" event fires (il2cpp thd) │
    │                     ├─ 4. engine attaches + builds the Lua world│
    │                     ├─ 5. runs  .../files/scripts/init.lua      │
    │                     └─ 6. watch loop → hot reload               │
    │                                                                  │
    │  Lua ◀── sol2 ──▶ reflection (BNM) ──▶ il2cpp runtime            │
-   │  Lua ◀── typed bridges + Dobby ──▶ native method hooks           │
+   │  Lua ◀── libffi closures + GlossHook ──▶ native method hooks     │
    └──────────────────────────────────────────────────────────────────┘
 ```
 
 | | |
 |---|---|
-| CI | ![Build](https://github.com/OWNER/unity-lua-engine/actions/workflows/android-build.yml/badge.svg) |
-| License | MIT (deps: BNM MIT, Dobby Apache-2.0, Lua MIT, sol2 MIT) |
+| CI | ![Build](https://github.com/callmehuda/unity-lua-engine/actions/workflows/android-build.yml/badge.svg) |
+| License | MIT (deps: BNM MIT, GlossHook MIT, libffi MIT, Lua MIT, sol2 MIT) |
 | Targets | `arm64-v8a`, `armeabi-v7a`, Android 5.0+ (API 21), 16 KB-page ready |
 | Unity | 2022.2 – 6000.x out of the box; rebuild flags for 2018.4 – 2021.3 |
 
@@ -76,10 +76,13 @@ reinstall, no game patching beyond loading the library.
   call constructors, invoke any method with automatically marshalled
   arguments (objects, strings, enums, `out`/`ref` parameters, Vector
   types…).
-- **Dynamic hooking from Lua.** Inline hooks (Dobby) with compile-time typed
-  bridges: inspect and modify arguments in place, skip the original method,
-  override the return value, handle by-reference parameters — from a plain
-  Lua function.
+- **Dynamic hooking from Lua.** Inline hooks (**GlossHook**) lowered through
+  **libffi closures** built from each method's real runtime signature:
+  inspect and modify arguments in place — including **value types/structs**
+  (boxed objects whose fields you can edit), `Vector2/3/4`, strings and
+  objects — skip the original method, override the return value, handle
+  by-reference parameters — from a plain Lua function, with **no argument
+  count or signature-shape limits**.
 - **Unity sugar.** `GameObject.find`, `go.transform.position`,
   `t.local_scale`, `get_component`, `destroy`, cached method lookups, plus
   pure-Lua `Vector2/3/4`, `Quaternion` and `Color` math types with the usual
@@ -94,11 +97,12 @@ reinstall, no game patching beyond loading the library.
 | Concern | Choice | Rationale |
 |---|---|---|
 | IL2CPP reflection | **BNM-Android v2.5.2** (MIT) | The most complete runtime IL2CPP reflection library for Android: class/method/field lookup by name across all images, GC-safe object handling, `il2cpp_init` hooking with late-init support, Unity 5.6–6000.x metadata support. |
-| Inline hooking | **Dobby** @ `e9fe7fb` (Apache-2.0) | Battle-tested in the Android modding ecosystem, ARM + ARM64 relocation/trampoline support, `DobbyDestroy` (needed by BNM's late-init unhook). Pinned to the last pre-refactor commit (2023-04) because upstream master is mid-refactor and does not build for `armeabi-v7a`; two small configure-time patches keep the pinned commit linking on modern NDKs (see `cmake/deps.cmake`). |
+| Inline hooking | **GlossHook** @ `0647fc8` (MIT) | Production-proven inline/GOT hooking engine (powers AndroidModLoader and its GTA mod ecosystem): thumb/arm/arm64 support, per-hook enable/disable/delete, register-level APIs. Ships prebuilt static libs for ARM/ARM64, so the whole engine links against the exact tested binaries. Replaced Dobby in v1.1. |
+| Dynamic FFI | **libffi 3.4.7** (MIT) | Replaces v1.0's pre-generated template bridge grid (~19 000 instantiations, binary bloat, hard 5-argument/signature-shape limits). Each hook now gets one `ffi_closure` whose `ffi_cif` is synthesized from the method's runtime metadata — exact il2cpp AOT ABI for any argument count, integer width, float, and struct (including HFAs such as `Vector3`) on both ABIs, with the same closure slot array reused to call the original via `ffi_call`. | 
 | Scripting runtime | **Lua 5.4.9** (MIT) | Modern semantics (integers, generational GC), trivially cross-compiles for both ABIs. LuaJIT was considered, but it pins the language to 5.1, its arm64 story needs `LJ_GC64` tweaks, and modding scripts are not JIT-bound. |
 | C++ ↔ Lua bindings | **sol2 v3.5.0** (MIT) | Idiomatic, header-only, full Lua 5.4 support, low-overhead usertypes for the object wrappers and math types. |
 | C++ standard | C++20 | Required by BNM. |
-| NDK | r27d (clang 18) | Current LTS line; 16 KB-page toolchain support. |
+| NDK | r27c (clang 18) | Current LTS line; 16 KB-page toolchain support. |
 
 ## Architecture
 
@@ -107,58 +111,115 @@ src/
 ├── engine/          startup, lifecycle, script loading, hot reload
 │   ├── entry.cpp        constructor / JNI_OnLoad / init() → bootstrap thread
 │   ├── engine.cpp       Lua state lifecycle, package + scripts-dir resolution,
-│   │                    watch loop (mtime polling, debounce), hook manager
+│   │                    watch loop (mtime polling, debounce), hook manager,
+│   │                    LuaObject GC-handle RAII (copy = fresh handle)
 ├── support/         the bridge layer (the interesting part)
 │   ├── types.hpp        Kind/Variant value model
 │   ├── il2cpp_api.*     dlsym-resolved il2cpp C API + UTF-16/8 strings
-│   ├── signature.*      runtime signature classification (il2cpp → bridge kinds)
-│   ├── bridges_core.cpp micro-stub writer, hook installation, registry keys
-│   ├── bridges_grid.hpp the typed bridge template + grid builder
-│   └── bridges_*.cpp    one TU per return kind instantiating the grid
+│   ├── signature.*      runtime signature classification (il2cpp → bridge
+│   │                    kinds + scalar widths + struct classes)
+│   └── ffi_bridge.*     libffi closure core: ffi_type synthesis from il2cpp
+│                        field layouts (cached per class), cif building,
+│                        the closure bind function, GlossHook install/enable/
+│                        disable
 └── bindings/        the Lua-facing API
     ├── log_binding.cpp  log.* (printf-style, custom tag), print, Lua.*
     ├── reflection.cpp   class()/Class/Method/Field/Object + value marshalling
+    │                    (boxed struct presentation, sized field access)
     ├── math_types.cpp   Vector2/3/4, Quaternion, Color
     ├── unity.cpp        GameObject/Transform sugar (cached per-class methods)
     └── hooking.cpp      hook()/unhook()/RunHookCallback + Ref (out/ref) type
+tests/
+└── ffi_host_test/  host (x86_64) unit test of the bridge mechanics: struct
+                    fillers, closure→ffi_call forwarding, sized write-back,
+                    skip/override, struct mutation (the v1.1 crash case)
+cmake/
+├── deps.cmake          pinned FetchContent for BNM/GlossHook/libffi/Lua/sol2
+├── libffi.cmake         CMake port of libffi 3.4.7 for Android
+└── libffi-android/      vendored Android closure patches (runtime memfd +
+                        ashmem backends) + fficonfig.h
 ```
 
 ### How hooking works
 
 1. **Classification** — the method's `MethodInfo` is inspected at hook time;
-   every parameter and the return value are classified into a small set of
-   *bridge kinds* (`I` integer/pointer slot, `F`/`D` float/double,
-   `V2`/`V3`/`V4` homogeneous float aggregates) plus a *Lua presentation*
-   (number, string, object, math type, by-ref wrapper).
-2. **Typed bridges** — a compile-time grid of ~19 000 tiny template functions
-   covers the practical signature space. The bridge for a signature receives
-   the call with the exact C ABI of the original method (the il2cpp AOT
-   convention appends a trailing `const MethodInfo*`, which the grid accounts
-   for), converts register arguments into `Variant` cells, and runs the Lua
-   callback.
-3. **Micro-stubs** — `DobbyHook` needs a per-hook replacement function, so
-   each hook gets a 28-byte (arm64) / 16-byte (arm32) hand-assembled stub
-   that loads its `HookData*` into the scratch register (`x16`/`ip`) and
-   tail-jumps to the typed bridge. The bridge captures that register with an
-   inline `asm` before anything else can clobber it (the whole 32-bit build
-   is compiled in ARM mode to keep the stub/bridge boundary simple).
-4. **Re-entrancy & threading** — all Lua execution is serialized by a
+   every parameter and the return value are classified into *bridge kinds*
+   (`I` integer slot with its true 1/2/4/8-byte width, `F`/`D` float/double,
+   `V2`/`V3`/`V4` homogeneous float aggregates, `Struct` arbitrary value
+   types) plus a *Lua presentation* (number, string, object, math type,
+   boxed struct, by-ref wrapper).
+2. **`ffi_type` synthesis** — integer scalars map to sized `ffi_type`
+   variants (ABI-critical: on `armeabi-v7a` an `int` takes one core
+   register while a `long` takes an aligned register pair); pointers,
+   strings and objects map to `ffi_type_pointer`; `Vector2/3/4`,
+   `Quaternion`, `Color`, `Rect` map to static float-aggregate types (HFAs
+   travel in FP registers on arm64, exactly like the AOT code); every other
+   value type is described **dynamically from the il2cpp field layout**:
+   instance fields (with value-type header adjustment, the same math BNM
+   uses), nested value types inlined recursively, enums as their underlying
+   width, reference fields as pointers, and `sint8` filler elements for
+   explicit gaps. `ffi_type.size`/`alignment` are set to the real il2cpp
+   values, so libffi never re-layouts them — the element list only drives
+   register classification. Types are cached per `Il2CppClass`.
+3. **Closures + GlossHook** — `ffi_prep_closure_loc` binds the cif to a
+   shared bind function (user data = the `HookData*`), and `GlossHook`
+   redirects the method's `methodPointer` to the closure's callable. No
+   hand-written machine-code stubs, no compile-time signature grid: one
+   ~40-line bind function covers every signature.
+4. **The bind function** — receives the call with the exact callee ABI:
+   argument slots are exposed as `void** avalue` (register spills and stack
+   slots alike). It runs the Lua callback with each argument presented per
+   its classification (structs are **boxed** — `il2cpp_value_box` — so
+   scripts read/write their fields), writes possibly modified values back
+   into the slots with **sized** copies, then either skips the original
+   (zeroing the return slot, applying any override), or forwards through
+   `ffi_call(cif, trampoline, ret, avalue)` — the same cif and slot array,
+   which is precisely the symmetry libffi was designed for.
+5. **Re-entrancy & threading** — all Lua execution is serialized by a
    *recursive* mutex, so hooks firing on game threads while scripts run is
-   safe, and a hook callback may itself call hooked methods. Soft-unhooked or
-   reloading hooks forward to the original with near-zero overhead. Callback
-   errors are caught, throttled, and logged — never propagated into the game.
+   safe, and a hook callback may itself call hooked methods. Unhooking uses
+   GlossHook's per-hook `Disable` (the trampoline stays valid for in-flight
+   calls); soft-unhooked or reloading hooks forward to the original with
+   near-zero overhead. Callback errors are caught, throttled, and logged —
+   never propagated into the game.
+
+### The v1.1 SIGSEGV fix (struct-parameter crash)
+
+Hooking methods with struct/value-type parameters (for example
+`bool Game::IsUnlocked(TouhouChess.CharacterEntry)`) crashed with a
+backtrace ending in `UleBridge → RunHookCallback → MakeObject →
+~LuaObject → libil2cpp.so`. Root causes, all fixed:
+
+1. **`LuaObject` shared GC handles.** The wrapper owned an il2cpp GC handle
+   freed in its destructor, but had implicit copy semantics: every copy
+   (one stack local in `MakeObject`, the Lua-side userdata, every sol2
+   pass-through) shared the *same* handle. The first destructor freed it,
+   the second double-freed it inside `libil2cpp.so`, and any use in between
+   dereferenced a dangling handle. `LuaObject` is now a proper RAII type:
+   copies allocate their own handle on the same target, moves transfer
+   ownership, destruction frees exactly one handle.
+2. **Structs were either mis-marshalled or rejected.** The old template
+   grid had no true struct representation: ≤ 8-byte structs were pushed
+   through integer slots and anything larger was refused. With the libffi
+   bridge, structs are described by their real layout (see above) and
+   presented to Lua as boxed objects; modified values are unboxed back
+   into the exact argument slot bytes.
+3. **Oversized write-backs.** The old bridge wrote whole 8-byte `Variant`
+   cells; the new one performs width-exact writes (1/2/4/8 bytes for
+   scalars, `class_value_size` bytes for structs) into the packed libffi
+   slots, so adjacent arguments can no longer be corrupted.
 
 ### Calling methods from Lua
 
 Reflection calls go through `il2cpp_runtime_invoke` with automatically
 marshalled `params[]` (boxed value types, direct references, `out`/`ref`
 slots), which supports *any* signature, including generic instantiations and
-by-reference parameters — no bridge grid needed for calls.
+by-reference parameters.
 
 ## Build from source
 
-Requirements: Android NDK r27+ (older NDKs back to r25 work with the same
-patches), CMake ≥ 3.22, Ninja.
+Requirements: Android NDK r27+ (older NDKs back to r25 work), CMake ≥ 3.22,
+Ninja.
 
 ```bash
 pip install 'cmake==3.31.6' ninja      # or your distro's cmake/ninja
@@ -169,8 +230,9 @@ export NDK=/path/to/android-ndk-r27d
 ULE_UNITY_VER=213 ./build.sh          # target Unity 2021.3 games
 ```
 
-Dependencies (BNM, Dobby, Lua, sol2) are fetched and patched automatically at
-configure time — exact pinned commits, no submodules, fully reproducible.
+Dependencies (BNM, GlossHook, libffi, Lua, sol2) are fetched automatically at
+configure time — exact pinned commits/tarballs, no submodules, fully
+reproducible.
 
 Manual CMake equivalent:
 
@@ -189,11 +251,16 @@ CMake options:
 | `ULE_UNITY_VER` | `231` | il2cpp struct-layout target (see [compatibility](#unity-version-compatibility)) |
 | `ULE_BNM_LOGS` | `ON` | Route BNM's error/warning logs to logcat (tag `UnityLua/BNM`) |
 
-After building, `tools/check_bridges.py <path/to/libunitylua.so>` disassembles
-every generated bridge and verifies the ABI contract (the `x16`/`ip` context
-register is captured before anything else can clobber it). CI runs it on both
-ABIs; it needs the NDK's `llvm-objdump`/`llvm-nm` on `PATH` or
-`NDK_TOOLCHAIN_BIN` set.
+After building, run the host-side bridge unit tests (no device needed):
+
+```bash
+(cd tests/ffi_host_test && cmake -B build && cmake --build build && ./build/ffi_host_test)
+```
+
+They validate the exact marshalling patterns the engine uses — struct
+filler layout, closure→`ffi_call` forwarding, sized write-backs,
+skip/override and struct mutation — against the same libffi sources the
+Android build compiles. CI runs them on every push.
 
 ## Deploying into a game
 
@@ -373,15 +440,19 @@ Decision table:
 Signature coverage (per method, excluding `this` and the hidden
 `MethodInfo*`):
 
-- **0–3 arguments, any supported type** (`int`/`bool`/enum/pointer/object/
-  string/`float`/`double`/`Vector2`/`Vector3`/`Vector4`/`Quaternion`/`Color`)
-- **4 arguments**: primitives, or primitives + exactly one struct argument
-- **5 arguments**: primitives only
+- **Any argument count** (capped at 32 for sanity; il2cpp methods stay well
+  below)
+- **Any parameter type**: integers of every width (`bool`, `byte`, `char`,
+  `short`, `int`, `long`, enums, `IntPtr`…), `float`/`double`, strings,
+  objects/arrays, pointers, `Vector2/3/4`, `Quaternion`, `Color`, `Rect`,
+  **and arbitrary user structs** — described from their runtime field
+  layout, presented as boxed objects with readable/writable fields
+- **Returns of the same type set**, including struct returns
 
-Returns of the same type set are supported. Outside the grid, `hook()`
-raises a descriptive Lua error (use `method:call` instead — it supports any
-signature). The grid is trivially extendable in `bridges_grid.hpp`; each
-return kind lives in its own TU to keep build memory sane.
+`hook()` raises a descriptive Lua error only for genuinely unmarshalleable
+signatures (explicit-layout structs with overlapping/unaligned members,
+  > 1 KB value types, by-ref returns). Everything else works out of the box;
+  `method:call` remains available for any signature at all.
 
 Notes:
 
@@ -390,6 +461,10 @@ Notes:
 - Calling a hooked method from Lua routes through the hook (expected; guard
   with a flag if you need the raw behaviour).
 - `out`/`ref` parameters are presented as `Ref` objects (see above).
+- Struct arguments arrive **boxed**: `ctx.args[i]:get("hp")`,
+  `ctx.args[i]:set("hp", 99)`; modifications are written back before the
+  call continues. Returning a boxed struct (`ctx.return_value = obj`)
+  overrides struct returns.
 - Hook callbacks serialize on a global Lua mutex — keep them fast.
 
 ## Hot reload
@@ -429,20 +504,25 @@ target, rebuild with the matching flag:
 | `BNM could not hook il2cpp via dlsym` | Stripped/obfuscated il2cpp exports; try the JNI loader path (`BNM::Loading::TryLoadByJNI`) from a loader with a `JavaVM`. |
 | `no init.lua found yet` | Create `/sdcard/Android/data/<pkg>/files/scripts/init.lua`; on scoped-storage-restricted ROMs use the internal fallback or `UNITY_LUA_SCRIPTS_DIR`. |
 | Reflection finds nothing / garbage values | Unity version mismatch — check the `Unity version` log line and rebuild with the right `ULE_UNITY_VER`. |
-| `unsupported hook signature` | Signature outside the bridge grid (see above) — call instead of hook, or extend the grid and rebuild. |
+| `hook()` error about a value type | Explicit-layout struct with overlapping/unaligned members or > 1 KB — call instead of hook (still works via runtime invoke). |
+| `ffi_closure_alloc failed` in logcat | The device blocks executable closure memory (Android 10 + hardened W^X without memfd/ashmem). Extremely rare on Android 11+; all non-hook features still work. |
 | Callback errors flood logcat | The engine throttles to the first 3 then every 100th; fix the script and save to hot-reload. |
 
 ## Project layout
 
 ```
 unity-lua-engine/
-├── .github/workflows/android-build.yml   CI: both ABIs → GitHub Releases
-├── cmake/            deps.cmake (pinned FetchContent + patches),
-│                     BNM_GlobalSettings.hpp.in (Dobby-wired BNM config)
+├── .github/workflows/android-build.yml   CI: host bridge tests + both ABIs
+│                                        → GitHub Releases
+├── cmake/            deps.cmake (pinned FetchContent), libffi.cmake (Android
+│                     port), libffi-android/ (closure patches + config),
+│                     BNM_GlobalSettings.hpp.in (GlossHook-wired BNM config)
 ├── examples/init.lua rich, commented example mod
 ├── src/engine/       bootstrap, lifecycle, watch loop
-├── src/support/      bridge layer (stubs, grid, classification, il2cpp API)
-└── src/bindings/     Lua API modules
+├── src/support/      libffi bridge layer (ffi_type synthesis, closures,
+│                     classification, il2cpp API)
+├── src/bindings/     Lua API modules
+└── tests/            host unit tests for the bridge mechanics
 ```
 
 ## Legal

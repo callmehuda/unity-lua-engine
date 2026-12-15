@@ -40,6 +40,55 @@ Engine& Engine::Get() {
     return e;
 }
 
+// ---------------------------------------------------------------------------
+// LuaObject: GC-handle RAII (see engine.hpp for the v1.1 crash-fix notes)
+// ---------------------------------------------------------------------------
+
+static uint32_t NewHandleOn(il2cpp::Il2CppObject* o) {
+    if (!o || !il2cpp::api.gchandle_new) return 0;
+    return il2cpp::api.gchandle_new(o, 0);
+}
+
+static il2cpp::Il2CppObject* TargetOf(const LuaObject& lo) {
+    if (lo.obj) return lo.obj;
+    if (lo.handle && il2cpp::api.gchandle_get_target)
+        return il2cpp::api.gchandle_get_target(lo.handle);
+    return nullptr;
+}
+
+LuaObject::LuaObject(il2cpp::Il2CppObject* o) : obj(o), handle(NewHandleOn(o)) {}
+
+LuaObject::LuaObject(const LuaObject& other)
+    : obj(TargetOf(other)), handle(NewHandleOn(obj)) {}
+
+LuaObject& LuaObject::operator=(const LuaObject& other) {
+    if (this != &other) {
+        il2cpp::Il2CppObject* t = TargetOf(other);
+        uint32_t h = NewHandleOn(t);
+        if (handle && il2cpp::api.gchandle_free) il2cpp::api.gchandle_free(handle);
+        obj = t;
+        handle = h;
+    }
+    return *this;
+}
+
+LuaObject::LuaObject(LuaObject&& other) noexcept
+    : obj(other.obj), handle(other.handle) {
+    other.obj = nullptr;
+    other.handle = 0;
+}
+
+LuaObject& LuaObject::operator=(LuaObject&& other) noexcept {
+    if (this != &other) {
+        if (handle && il2cpp::api.gchandle_free) il2cpp::api.gchandle_free(handle);
+        obj = other.obj;
+        handle = other.handle;
+        other.obj = nullptr;
+        other.handle = 0;
+    }
+    return *this;
+}
+
 LuaObject::~LuaObject() {
     if (handle && il2cpp::api.gchandle_free) il2cpp::api.gchandle_free(handle);
 }
@@ -167,28 +216,20 @@ uint64_t Engine::InstallLuaHook(const BNM::MethodBase& method, sol::function cal
     auto it = hooksByTarget.find(target);
     if (it != hooksByTarget.end()) {
         hd = it->second;
-        if (hd->active)
+        if (hd->active.load())
             throw std::runtime_error(
                 "method already hooked (call unhook() on the previous handle first): " +
                 std::string(PrettySignature(info)));
-        // reuse the installed Dobby hook
+        // re-arm an existing (soft-unhooked) hook: re-enable the GlossHook
+        // entry; the closure/cif stay valid
+        HookEnableGloss(hd);
     } else {
         // classify signature (throws with a friendly message)
         SigInfo sig = ClassifyMethod(info);
 
-        void* bridge = FindBridge(sig);
-        if (!bridge) {
-            throw std::runtime_error(
-                "unsupported hook signature: " + PrettySignature(info) +
-                " [" + DescribeKinds(sig) + "]; the prebuilt bridge grid covers "
-                "up to 3 arguments of any type, 4 arguments with at most one "
-                "struct, and 5 primitive arguments");
-        }
-
         hd = new HookData();
         hd->id = nextHookId++;
         hd->target = target;
-        hd->bridge = bridge;
         hd->sig = sig;
 
         std::string what = PrettySignature(info);
@@ -205,7 +246,7 @@ uint64_t Engine::InstallLuaHook(const BNM::MethodBase& method, sol::function cal
     callback.push(L);
     hd->callbackRef = luaL_ref(L, LUA_REGISTRYINDEX);
     hd->ctxRef = LUA_NOREF;   // any old ref died with the previous state
-    hd->active = true;
+    hd->active.store(true);
 
     LOGI("[hook] #%llu %s", (unsigned long long) hd->id,
          PrettySignature(info).c_str());
@@ -221,7 +262,8 @@ bool Engine::UnhookById(uint64_t id) {
         luaL_unref(lua->lua_state(), LUA_REGISTRYINDEX, hd->callbackRef);
     }
     hd->callbackRef = LUA_NOREF;
-    hd->active = false;   // soft unhook: bridge forwards to the original
+    hd->active.store(false);      // bridge fast-path: forward via trampoline
+    HookDisableGloss(hd);         // restore the original flow at hook level
     return true;
 }
 
@@ -231,15 +273,19 @@ HookData* Engine::HookById(uint64_t id) {
 }
 
 void Engine::DeactivateAllHooks() {
+    // Soft-off only (no GlossHookDisable): the Lua world is being torn down
+    // on the watcher thread while game threads may be mid-flight inside the
+    // closures; they observe active == false and forward through the
+    // trampoline untouched.
     for (auto& [_, hd] : hooksByTarget) {
-        hd->active = false;
+        hd->active.store(false);
         hd->callbackRef = LUA_NOREF;  // refs die with the closing state
     }
 }
 
 size_t Engine::HookCount() {
     size_t n = 0;
-    for (auto& [_, hd] : hooksByTarget) if (hd->active) ++n;
+    for (auto& [_, hd] : hooksByTarget) if (hd->active.load()) ++n;
     return n;
 }
 

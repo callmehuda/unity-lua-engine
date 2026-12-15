@@ -18,3 +18,9 @@ cmake_install.cmake
 .idea/
 *.swp
 .DS_Store
+
+# local build trees
+build*/
+
+# host test build
+tests/ffi_host_test/build/

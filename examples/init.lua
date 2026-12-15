@@ -116,7 +116,22 @@ log.i("hook installed: %s", hTime.id)
 --     -- ctx.return_value = 0            -- ...and decide the result
 -- end)
 
--- Example C: out/ref parameters arrive as ref() wrappers:
+-- Example C: struct / value-type parameters (the v1.1 headline feature).
+-- Struct args arrive as boxed objects: read/write their fields, and the
+-- modified value is written back before the original runs. This exact
+-- pattern used to SIGSEGV in v1.0 (bool Game::IsUnlocked(SomeStruct)):
+--
+-- local Game = class("Assembly-CSharp", "Game")
+-- hook(Game:method("IsUnlocked"), function(ctx)
+--     local entry = ctx.args[1]            -- boxed TouhouChess.CharacterEntry
+--     log.i("entry.id=%d hp=%d unlocked=%s",
+--           entry:get("id"), entry:get("hp"), tostring(entry:get("unlocked")))
+--     entry:set("hp", 999)                 -- modify a struct field in place
+--     -- ctx.skip_original = true          -- or bypass the game's logic
+--     -- ctx.return_value = true           -- ...and force the result
+-- end)
+
+-- Example D: out/ref parameters arrive as ref() wrappers:
 --
 -- local Physics = class("UnityEngine.Physics")
 -- local rb = ... -- a Rigidbody wrapper
