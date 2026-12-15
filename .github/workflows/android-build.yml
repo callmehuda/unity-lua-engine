@@ -101,8 +101,8 @@ jobs:
       - name: Package
         run: |
           mkdir -p release
-          cp artifacts/arm64-v8a/libunitylua.so release/libunitylua-arm64-v8a.so
-          cp artifacts/armeabi-v7a/libunitylua.so release/libunitylua-armeabi-v7a.so
+          cp artifacts/unitylua-arm64-v8a/libunitylua.so release/libunitylua-arm64-v8a.so
+          cp artifacts/unitylua-armeabi-v7a/libunitylua.so release/libunitylua-armeabi-v7a.so
           cd release && sha256sum *.so > SHA256SUMS.txt && cd ..
           zip -j release/unitylua-android.zip release/*
 
