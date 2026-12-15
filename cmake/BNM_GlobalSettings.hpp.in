@@ -1,0 +1,85 @@
+// ---------------------------------------------------------------------------
+// UnityLua -> BNM-Android user settings (generated at CMake configure time).
+//
+// This file replaces BNM's include/BNM/UserSettings/GlobalSettings.hpp.
+// It wires BNM to the Dobby hooking backend and selects the il2cpp header
+// target (ULE_UNITY_VER). See BNM's original file for all available knobs.
+// ---------------------------------------------------------------------------
+#if __cplusplus < 202002L
+static_assert(false, "ByNameModding requires C++20 and above!");
+#endif
+
+#pragma once
+
+// --- Unity / il2cpp struct-layout target -----------------------------------
+// 231 -> 2022.2 / 2022.3 / 2023.x / 6000.x   (default)
+// 213 -> 2021.3.x   203 -> 2019.4/2020.x   184 -> 2018.x
+#define UNITY_VER @ULE_UNITY_VER@
+#define UNITY_PATCH_VER @ULE_UNITY_PATCH_VER@
+
+// --- BNM feature set --------------------------------------------------------
+#define BNM_CLASSES_MANAGEMENT
+#define BNM_COROUTINE
+#define BNM_USE_IL2CPP_ALLOCATOR
+
+// --- String obfuscation (not used by UnityLua) ------------------------------
+#define BNM_OBFUSCATE(str) str
+#define BNM_OBFUSCATE_TMP(str) str
+
+// --- Hooking backend: Dobby --------------------------------------------------
+#include <dobby.h>
+
+template<typename PTR_T, typename NEW_T, typename T_OLD>
+inline void *BasicHook(PTR_T ptr, NEW_T newMethod, T_OLD &oldBytes) {
+    if ((void *) ptr != nullptr)
+        DobbyHook((dobby_dummy_func_t) ptr, (dobby_dummy_func_t) newMethod,
+                  (dobby_dummy_func_t *) &oldBytes);
+    return (void *) ptr;
+}
+
+template<typename PTR_T, typename NEW_T, typename T_OLD>
+inline void *BasicHook(PTR_T ptr, NEW_T newMethod, T_OLD &&oldBytes) {
+    if ((void *) ptr != nullptr)
+        DobbyHook((dobby_dummy_func_t) ptr, (dobby_dummy_func_t) newMethod,
+                  (dobby_dummy_func_t *) &oldBytes);
+    return (void *) ptr;
+}
+
+template<typename PTR_T>
+inline void Unhook(PTR_T ptr) {
+    if ((void *) ptr != nullptr) DobbyDestroy((void *) ptr);
+}
+
+// --- dlfcn / memory ----------------------------------------------------------
+#include <dlfcn.h>
+#define BNM_dlopen dlopen
+#define BNM_dlsym dlsym
+#define BNM_dlclose dlclose
+#define BNM_dladdr dladdr
+
+#include <cstdlib>
+#define BNM_malloc malloc
+#define BNM_free free
+
+// --- Logging ------------------------------------------------------------------
+#include <android/log.h>
+#define BNM_TAG "UnityLua/BNM"
+
+@ULE_BNM_LOGS_BLOCK@
+
+#define BNM_CHECK_SELF(returnValue) ((void)0)
+#define BNM_LOG_DEBUG(...) ((void)0)
+#define BNM_LOG_DEBUG_IF(condition, ...) ((void)0)
+
+// --- BNM pointer types ---------------------------------------------------------
+namespace BNM {
+#if defined(__LP64__)
+    typedef long BNM_INT_PTR;
+    typedef unsigned long BNM_PTR;
+#else
+    typedef int BNM_INT_PTR;
+    typedef unsigned int BNM_PTR;
+#endif
+}
+
+#define BNM_VER "2.5.2"

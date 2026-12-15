@@ -1,0 +1,117 @@
+name: Build Android Native Libraries
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      unity_ver:
+        description: 'il2cpp target (231=2022.2-6000.x, 213=2021.3, 203=2019.4-2020.x, 184=2018.x)'
+        required: false
+        default: '231'
+        type: string
+
+jobs:
+  build:
+    name: Build ${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [ arm64-v8a, armeabi-v7a ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK (needed by sdkmanager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;27.2.12479018'
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install 'cmake==3.31.6' ninja
+          cmake --version
+          ninja --version
+
+      - name: Resolve NDK path
+        run: |
+          NDK_DIR="$ANDROID_SDK_ROOT/ndk/27.2.12479018"
+          test -d "$NDK_DIR" || NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          test -d "$NDK_DIR" || { echo "NDK not found"; exit 1; }
+          echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Configure (${{ matrix.abi }})
+        run: |
+          UNITY_VER="${{ github.event.inputs.unity_ver || '231' }}"
+          echo "Building with ULE_UNITY_VER=$UNITY_VER"
+          cmake -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DULE_UNITY_VER="$UNITY_VER"
+
+      - name: Build
+        run: cmake --build build --target unitylua
+
+      - name: Verify output
+        run: |
+          ls -la build/libunitylua.so
+          file build/libunitylua.so
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h build/libunitylua.so | head -20
+
+      - name: Verify bridge ABI contract
+        run: |
+          export NDK_TOOLCHAIN_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 tools/check_bridges.py build/libunitylua.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unitylua-${{ matrix.abi }}
+          path: build/libunitylua.so
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Package
+        run: |
+          mkdir -p release
+          cp artifacts/arm64-v8a/libunitylua.so release/libunitylua-arm64-v8a.so
+          cp artifacts/armeabi-v7a/libunitylua.so release/libunitylua-armeabi-v7a.so
+          cd release && sha256sum *.so > SHA256SUMS.txt && cd ..
+          zip -j release/unitylua-android.zip release/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/libunitylua-arm64-v8a.so
+            release/libunitylua-armeabi-v7a.so
+            release/unitylua-android.zip
+            release/SHA256SUMS.txt
+          generate_release_notes: true
