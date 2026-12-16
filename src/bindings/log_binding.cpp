@@ -181,7 +181,6 @@ void OpenAll(sol::state& lua) {
     OpenIntrospection(lua);
     OpenJni(lua);
     OpenTrace(lua);
-    OpenDispatchBinding(lua);
     OpenUtilModules(lua);
 
     // full multi-arg print -> logcat INFO (tab separated like stock print),
@@ -196,7 +195,10 @@ void OpenAll(sol::state& lua) {
         ule::log::WriteLine(ANDROID_LOG_INFO, msg.c_str());
     });
 
-    // engine namespace
+    // engine namespace -- created BEFORE OpenDispatchBinding below: that
+    // module extends it (Lua.run_on_main / on_update / after / on_unload).
+    // It reads the global as sol::table; doing that before the table exists
+    // raises a Lua error outside any protected call and aborts at boot.
     sol::table Lua = lua.create_table("Lua");
     Lua["version"] = ULE_VERSION;
     Lua.set_function("info", [](sol::this_state ts) {
@@ -222,6 +224,10 @@ void OpenAll(sol::state& lua) {
     });
     Lua.set_function("package_name", []() { return Engine::Get().packageName; });
     Lua.set_function("scripts_dir", []() { return Engine::Get().scriptsDir; });
+
+    // extends the Lua namespace above (main-thread scheduling, on_unload,
+    // unity.component) -- must open AFTER the "Lua" table is populated.
+    OpenDispatchBinding(lua);
 }
 
 } // namespace ule::bindings

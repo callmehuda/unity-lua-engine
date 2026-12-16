@@ -93,7 +93,14 @@ Il2CppObject* CreateHiddenGameObject(const char* name) {
 
 void OpenDispatchBinding(sol::state& lua) {
     // --- extend the Lua namespace (created in log_binding.cpp) ---------------
-    sol::table LuaNS = lua["Lua"];
+    // Guard: binding a nil global to sol::table raises a Lua error outside
+    // any protected call and aborts the process at boot. If "Lua" is missing
+    // or not a table (module opened standalone, OpenAll order regressed),
+    // create it so this module still opens cleanly.
+    sol::object existingNS = lua["Lua"];
+    sol::table LuaNS = existingNS.is<sol::table>()
+                           ? existingNS.as<sol::table>()
+                           : lua.create_table("Lua");
 
     LuaNS.set_function("run_on_main", [](sol::function fn) {
         Engine& e = Engine::Get();
